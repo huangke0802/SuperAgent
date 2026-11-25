@@ -32,6 +32,35 @@ class Settings(BaseSettings):
     db_password: str = "local-dev-password"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
 
+    runtime_adapter: Literal["mock", "claude"] = "mock"
+    runtime_environment: Literal["local", "docker"] = "local"
+    runtime_workspace_root: str = str(PROJECT_ROOT / ".runtime-workspaces")
+    runtime_timeout_seconds: float = Field(default=120.0, gt=0, le=86400)
+    runtime_event_buffer_bytes: int = Field(default=1024 * 1024, gt=0)
+    runtime_output_limit_bytes: int = Field(default=64 * 1024, gt=0)
+    runtime_protocol_limit_bytes: int = Field(default=4 * 1024 * 1024, gt=0)
+    runtime_stop_grace_seconds: float = Field(default=5.0, ge=0, le=60)
+    runtime_force_grace_seconds: float = Field(default=5.0, ge=0, le=60)
+    runtime_retention_seconds: float = Field(default=600.0, ge=0)
+    runtime_docker_image: str = "superagent-runtime-mock:local"
+    runtime_docker_network: str = "none"
+    runtime_docker_memory: str = "512m"
+    runtime_docker_cpus: str = "1.0"
+    runtime_docker_pids_limit: int = Field(default=128, gt=0)
+    runtime_allow_env_keys: str = ""
+    runtime_allowed_model_ids: str = ""
+    runtime_claude_program: str = "claude"
+    runtime_claude_permission_mode: Literal["default", "plan", "acceptEdits"] = "default"
+    runtime_claude_allowed_tools: str = ""
+    runtime_claude_include_partial_messages: bool = True
+    runtime_claude_base_url: str = ""
+    runtime_claude_auth_env_key: str = "ANTHROPIC_AUTH_TOKEN"
+    runtime_claude_default_model: str = ""
+    runtime_model_aliases: str = ""
+    runtime_gateway_token: str = ""
+    runtime_mock_scenario: str = "success"
+    runtime_reaper_interval_seconds: float = Field(default=30.0, gt=0, le=3600)
+
     def database_url(self) -> str:
         user = quote_plus(self.db_user)
         password = quote_plus(self.db_password)

@@ -1,0 +1,16 @@
+claude_stream.jsonl
+-------------------
+本机 CLI：claude 2.1.69 (Claude Code)，通过 `claude --version` 与
+  `claude --help` 记录非交互与结构化输出选项，未触发模型调用。
+文档：https://docs.anthropic.com/en/docs/claude-code/headless
+  实现时依据页面说明映射 system/init 的 session_id、assistant 与
+  text_delta 的文本、result 的 result/is_error/usage/total_cost_usd。
+复核：2026-11-25 再次尝试用 web_fetch 与 curl 获取该页面原文以获取
+  官方逐字样例，均因当前环境连接 docs.anthropic.com:443 超时失败；
+  因此没有取得可保存的官方事件文件或脱敏真实输出。
+说明：claude_stream.jsonl 是按上述文档字段名和本机 --help 合成的脱敏
+  协议夹具，不是真实模型输出，也不是逐字复制的官方样例。它只用于
+  验证分片拼接、事件映射、错误结果、未知事件、缺失字段和用量去重。
+  结论：Claude 协议与目标版本的真实兼容性未验证；真实模型调用需要
+  用户授权测试账号和明确费用范围，本轮未执行。
+  所有 id 均为虚构值，不含密钥、个人数据或企业内容。

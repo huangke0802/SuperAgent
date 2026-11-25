@@ -24,3 +24,6 @@ package = false
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+markers = [
+    "docker: requires a reachable Docker Engine and a prepared runtime image",
+]

@@ -15,6 +15,11 @@ _EXTRA_FIELDS = (
     "duration_ms",
     "request_id",
     "error_type",
+    "run_id",
+    "event_type",
+    "error_category",
+    "resource_id",
+    "cli_id",
 )
 
 
