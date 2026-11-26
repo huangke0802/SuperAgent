@@ -21,7 +21,8 @@ class StubSession:
 
 
 def build_client(fail_database: bool = False, extra_app=None) -> TestClient:
-    app = create_app()
+    # Health and contract tests do not need the chat service or a database.
+    app = create_app(chat_enabled=False)
     if extra_app is not None:
         extra_app(app)
 
@@ -42,6 +43,25 @@ def client() -> Generator[TestClient, None, None]:
 def database_down_client() -> Generator[TestClient, None, None]:
     with build_client(fail_database=True) as test_client:
         yield test_client
+
+
+@pytest.fixture(scope="session")
+def chat_database():
+    """A separate, empty, migrated MySQL schema for chat tests (skipped if unavailable)."""
+    from tests.chat_helpers import create_chat_database, drop_chat_database
+
+    engine = create_chat_database()
+    yield engine
+    drop_chat_database(engine)
+
+
+@pytest.fixture
+def chat_env(chat_database, tmp_path, monkeypatch) -> Generator[TestClient, None, None]:
+    """The real app (chat enabled) bound to the test database."""
+    from tests.chat_helpers import build_chat_env
+
+    with build_chat_env(chat_database, tmp_path, monkeypatch) as client:
+        yield client
 
 
 def add_test_routes(app: FastAPI) -> None:

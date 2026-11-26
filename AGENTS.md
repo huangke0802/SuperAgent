@@ -17,7 +17,10 @@
 
 - 没有 `src/components/ui`，也没有 React 封装的 `Button` / `IconButton` / `Select` / `SegmentedControl` / `StatusIndicator`。基础控件是 `ui.css` 里的 `cv-*` class，直接写在 JSX 上，交互逻辑由使用方实现。
 - 没有 `/dev/ui-kit`，没有 `check:ui-constraints` 或 `typecheck` 脚本。
-- `tokens.css`、`ui.css`、`fonts.css`、`subtitle-window.css` 目前都没有在 `main.tsx` 引入，`cv-*` class 在运行时不生效；存量页面实际生效的是 `workspace.css`、`demo-overrides.css`、`app.css`。
+- `tokens.css` 和 `ui.css` 已在 `main.tsx` 引入（先于 `workspace.css`），`cv-*` class 在运行时生效，可以且应当直接使用。`fonts.css`、`subtitle-window.css` 仍未引入；存量页面样式来自 `workspace.css`、`demo-overrides.css`、`app.css`。
+- 工作台页面在 `frontend/src/components/ChatWorkspace.tsx`（对话、消息、横幅），请求与 SSE 解析在 `frontend/src/api/chat.ts`；`App.tsx` 只保留外壳和占位入口。
+- 存量外壳（`.thread`、`.new-chat`、`.send`、`.bubble`）使用 `workspace.css` 的黑白变量，不必迁移；新控件（横幅按钮、状态、等宽数字）使用 `cv-*`。两套变量不要在同一个控件内混用。
+- 新增的错误提示没有红色可用：`workspace.css` 没有错误色变量，新样式需要错误色时用 `tokens.css` 的 `--color-danger`，并在整个控件上统一使用 `tokens.css` 变量。
 - `fonts.css` 引用 `@fontsource/ibm-plex-sans` 和 `@fontsource/ibm-plex-mono`，这两个包没有在 `package.json` 声明；直接引入会导致构建失败。
 - `subtitle-window.css` 是字幕浮窗样式，本仓库目前没有使用方。
 

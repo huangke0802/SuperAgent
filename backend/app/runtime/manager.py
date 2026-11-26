@@ -87,6 +87,11 @@ class RunHandle:
     def is_released(self) -> bool:
         return self._released
 
+    @property
+    def resource_id(self) -> str | None:
+        """Process or container reference once the run has started; None before that."""
+        return self._resource_id
+
     async def events(self) -> AsyncIterator[RunEvent]:
         await self.manager._claim_consumer(self)
         last_sequence = 0

@@ -1,0 +1,638 @@
+"""Chat service: turns, the single Runtime reader per turn, stop and saving.
+
+The service owns every background turn. Only the background task reads Runtime
+events; an SSE response just reads from a bounded display channel, so closing
+the page never cancels the CLI and never adds a second reader.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from datetime import datetime, timezone
+from typing import Any
+
+from ..core.config import Settings
+from ..db import session as db_session
+from ..db.models import utc_now
+from ..runtime.adapters import ADAPTER_FACTORIES
+from ..runtime.config import RuntimeConfig
+from ..runtime.contracts import EventType, RunEvent, RunRequest, RunResult, Usage
+from ..runtime.environments import ENVIRONMENT_FACTORIES
+from ..runtime import errors as runtime_errors
+from ..runtime.manager import RunHandle, RuntimeManager
+from .config import ChatConfig
+from .errors import ChatError, session_busy
+from .events import EventChannel
+from .storage import (
+    TurnOutcome,
+    TurnRecord,
+    begin_turn,
+    create_session,
+    get_session,
+    iso,
+    list_sessions,
+    load_messages,
+    mark_running,
+    message_payload,
+    recover_interrupted,
+    resume_environment_key,
+    safe_category,
+    safe_message,
+    save_final,
+    session_payload,
+)
+from .usage import UsageTotal, aggregate_usage
+
+logger = logging.getLogger("superagent.chat")
+
+
+def chat_config_from(settings: Settings, runtime_config: RuntimeConfig) -> ChatConfig:
+    adapter = runtime_config.adapter_name
+    environment = runtime_config.environment_name
+    # Resume is only possible when both the CLI and the environment support it.
+    resume_supported = bool(
+        ADAPTER_FACTORIES[adapter](runtime_config).capabilities.supports_session_resume
+        and ENVIRONMENT_FACTORIES[environment](runtime_config).capabilities.supports_session_resume
+    )
+    allowed_models = sorted(runtime_config.allowed_model_ids)
+    return ChatConfig(
+        identity_id=settings.chat_identity_id,
+        agent_id=settings.chat_agent_id,
+        default_title=settings.chat_default_title,
+        max_message_bytes=settings.chat_max_message_bytes,
+        max_reply_bytes=settings.chat_max_reply_bytes,
+        save_max_attempts=settings.chat_save_max_attempts,
+        adapter=adapter,
+        environment=environment,
+        timeout_seconds=runtime_config.timeout_seconds,
+        # One allow-listed model can be fixed server-side; the browser never sends one.
+        model_id=allowed_models[0] if len(allowed_models) == 1 else None,
+        workspace_root=runtime_config.workspace_root,
+        resume_supported=resume_supported,
+        cli_env_key=resume_environment_key(adapter, environment, runtime_config.workspace_root),
+    )
+
+
+class ActiveTurn:
+    """One in-flight send: its display channel, its Runtime handle and its stop state."""
+
+    def __init__(self, session_id: str, max_events: int, max_bytes: int) -> None:
+        self.session_id = session_id
+        self.run_id: str | None = None
+        self.record: TurnRecord | None = None
+        self.channel = EventChannel(max_events, max_bytes)
+        self.handle: RunHandle | None = None
+        self.cancel_requested = False
+        self.cancel_sent = False
+        self.error_published = False
+        self.done = False
+        self.ready = asyncio.Event()
+        self.task: asyncio.Task[None] | None = None
+
+
+class _Collector:
+    """Accumulates reply text in memory with a hard byte limit."""
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self.parts: list[str] = []
+        self.size = 0
+        self.truncated = False
+        self.usage_reports: list[Usage] = []
+        self.error: tuple[str, str] | None = None
+
+    def append(self, text: str) -> tuple[str | None, bool]:
+        """Return the delta to display and whether the limit was just reached."""
+        if not text or self.truncated:
+            return None, False
+        raw = text.encode("utf-8")
+        if self.size + len(raw) > self.limit:
+            # Deliver what still fits, cut on a character boundary, then stop.
+            room = self.limit - self.size
+            piece = raw[:room].decode("utf-8", "ignore") if room > 0 else ""
+            self.parts.append(piece)
+            self.size += len(piece.encode("utf-8"))
+            self.truncated = True
+            return piece or None, True
+        self.parts.append(text)
+        self.size += len(raw)
+        return text, False
+
+    @property
+    def text(self) -> str:
+        return "".join(self.parts)
+
+
+def _clip(text: str, limit: int) -> tuple[str, bool]:
+    raw = text.encode("utf-8")
+    if len(raw) <= limit:
+        return text, False
+    return raw[:limit].decode("utf-8", "ignore"), True
+
+
+def _naive(value: datetime | None) -> datetime | None:
+    if value is None or value.tzinfo is None:
+        return value
+    return value.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def _failed(
+    run_id: str,
+    category: str,
+    *,
+    text: str = "",
+    ended_at: datetime | None = None,
+) -> TurnOutcome:
+    return TurnOutcome(
+        run_id=run_id,
+        status="failed",
+        text=text,
+        truncated=False,
+        error_category=category,
+        error_message=safe_message(category),
+        session_ref=None,
+        runtime_run_id=None,
+        started_at=None,
+        ended_at=ended_at or utc_now(),
+        usage=UsageTotal(aggregation="unknown"),
+        resource_ref=None,
+    )
+
+
+class ChatService:
+    def __init__(
+        self,
+        cfg: ChatConfig,
+        runtime: RuntimeManager,
+        *,
+        sse_queue_events: int = 256,
+        sse_queue_bytes: int = 1024 * 1024,
+        heartbeat_seconds: float = 15.0,
+    ) -> None:
+        self.cfg = cfg
+        self.runtime = runtime
+        self.heartbeat_seconds = heartbeat_seconds
+        self._max_events = sse_queue_events
+        self._max_bytes = sse_queue_bytes
+        self._turns: dict[str, ActiveTurn] = {}
+        # session_id -> run_id whose final save failed (single instance only)
+        self._save_failed: dict[str, str] = {}
+        self._lock = asyncio.Lock()
+        self._tasks: set[asyncio.Task[None]] = set()
+        self._save_fn = save_final
+
+    # ----- lifecycle -----------------------------------------------------
+
+    async def start(self) -> dict[str, int] | None:
+        """Mark runs left pending/running by an earlier process; never re-run them."""
+        try:
+            return await asyncio.to_thread(self._recover)
+        except Exception as exc:  # noqa: BLE001 - report, but let the service start
+            logger.error(
+                "chat startup recovery failed",
+                extra={"error_type": type(exc).__name__, "error_category": "service_interrupted"},
+            )
+            return None
+
+    async def shutdown(self) -> None:
+        tasks = [
+            turn.task
+            for turn in self._turns.values()
+            if turn.task is not None and not turn.task.done()
+        ]
+        tasks.extend(task for task in self._tasks if not task.done())
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    # ----- reads and writes on a worker thread ----------------------------
+
+    def _recover(self) -> dict[str, int]:
+        with db_session.SessionLocal() as db, db.begin():
+            return recover_interrupted(db)
+
+    def create_session(self) -> dict[str, Any]:
+        with db_session.SessionLocal() as db, db.begin():
+            session = create_session(db, self.cfg)
+            return {
+                "session_id": session.id,
+                "title": session.title,
+                "status": session.status,
+                "created_at": iso(session.created_at),
+            }
+
+    def list_sessions(self) -> list[dict[str, Any]]:
+        with db_session.SessionLocal() as db:
+            sessions = list_sessions(db, self.cfg)
+            return [
+                session_payload(session, self._status_override(session.id))
+                for session in sessions
+            ]
+
+    def messages(self, session_id: str) -> dict[str, Any]:
+        with db_session.SessionLocal() as db:
+            session = get_session(db, self.cfg, session_id)
+            rows = load_messages(db, session_id)
+            head = session_payload(session, self._status_override(session.id))
+            return {
+                "session_id": session.id,
+                "status": head["status"],
+                "error": head["error"],
+                "messages": [message_payload(message, usage) for message, usage in rows],
+            }
+
+    def _begin(self, session_id: str, content: str, request_id: str | None) -> TurnRecord:
+        with db_session.SessionLocal() as db, db.begin():
+            return begin_turn(db, self.cfg, session_id, content, request_id)
+
+    def _mark_running(
+        self, run_id: str, started_at: datetime, resource_ref: str | None
+    ) -> None:
+        with db_session.SessionLocal() as db, db.begin():
+            mark_running(db, run_id, started_at, resource_ref)
+
+    def _save(self, outcome: TurnOutcome) -> None:
+        with db_session.SessionLocal() as db, db.begin():
+            self._save_fn(db, outcome)
+
+    def _session_status(self, session_id: str) -> dict[str, Any]:
+        with db_session.SessionLocal() as db:
+            session = get_session(db, self.cfg, session_id)
+            return session_payload(session, self._status_override(session_id))
+
+    # ----- one send -------------------------------------------------------
+
+    async def send(self, session_id: str, content: str, request_id: str | None) -> ActiveTurn:
+        """Record the send, queue `accepted`, and leave the turn ready to start."""
+        if session_id in self._save_failed:
+            raise session_busy(
+                "save_failed", {"code": "save_failed", "message": safe_message("save_failed")}
+            )
+        turn = await self._open(session_id)
+        try:
+            # Each chat runs in its own server-named workspace directory.
+            await asyncio.to_thread(
+                (self.cfg.workspace_base / session_id).mkdir, parents=True, exist_ok=True
+            )
+            record = await asyncio.to_thread(self._begin, session_id, content, request_id)
+        except OSError:
+            self._resolve(turn, None)
+            raise ChatError(500, "INTERNAL_ERROR", "服务器内部错误") from None
+        except BaseException:
+            self._resolve(turn, None)
+            raise
+        self._resolve(turn, record)
+        turn.channel.publish(
+            "accepted",
+            {
+                "user_message_id": record.user_message_id,
+                "assistant_message_id": record.assistant_message_id,
+            },
+            self._base(turn),
+        )
+        return turn
+
+    def start_turn(self, turn: ActiveTurn) -> None:
+        """Register the background task. The service keeps the reference."""
+        assert turn.run_id is not None
+        task = asyncio.create_task(self._execute(turn), name=f"chat-turn-{turn.run_id}")
+        turn.task = task
+        self._tasks.add(task)
+        task.add_done_callback(self._task_done)
+
+    async def start_turn_safely(self, turn: ActiveTurn) -> None:
+        """`start_turn`, or a saved failure if the background cannot be registered."""
+        assert turn.run_id is not None
+        try:
+            self.start_turn(turn)
+        except RuntimeError:
+            await self._complete(turn, None, _failed(turn.run_id, "submit_failed"))
+
+    async def _execute(self, turn: ActiveTurn) -> None:
+        record = turn.record
+        assert record is not None and turn.run_id is not None
+        collector = _Collector(self.cfg.max_reply_bytes)
+        handle: RunHandle | None = None
+        try:
+            request = RunRequest(
+                goal=record.content,
+                workspace=record.workspace,
+                adapter=self.cfg.adapter,
+                environment=self.cfg.environment,
+                timeout_seconds=min(
+                    self.cfg.timeout_seconds, self.runtime.config.timeout_seconds
+                ),
+                session_ref=record.session_ref,
+                model_id=self.cfg.model_id,
+                request_id=record.request_id,
+            )
+            try:
+                handle = await self.runtime.submit(request)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - startup failure: pending -> failed
+                outcome = self._submit_failure(turn.run_id, exc)
+                logger.warning(
+                    "chat run could not start",
+                    extra={"run_id": turn.run_id, "error_category": outcome.error_category},
+                )
+                turn.channel.publish(
+                    "error",
+                    {"code": outcome.error_category, "message": outcome.error_message},
+                    self._base(turn),
+                )
+                await self._complete(turn, None, outcome)
+                return
+            await self._publish_handle(turn, handle)
+
+            try:
+                async for event in handle.events():
+                    await self._on_event(turn, event, collector)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - the final result is still awaited
+                logger.warning(
+                    "chat event consumer failed",
+                    extra={"run_id": turn.run_id, "error_type": type(exc).__name__},
+                )
+            result = await handle.wait()
+            await self._complete(turn, handle, self._outcome(turn.run_id, result, collector))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - never leave a run pending
+            logger.error(
+                "chat turn crashed",
+                extra={
+                    "run_id": turn.run_id,
+                    "error_type": type(exc).__name__,
+                    "error_category": "internal_error",
+                },
+            )
+            try:
+                await self._complete(turn, handle, self._submit_failure(turn.run_id, exc))
+            except Exception:  # noqa: BLE001 - database may be down; restart marks it
+                logger.error("chat turn could not save its failure", extra={"run_id": turn.run_id})
+
+    async def _on_event(
+        self, turn: ActiveTurn, event: RunEvent, collector: _Collector
+    ) -> None:
+        base = self._base(turn)
+        channel = turn.channel
+        if event.type is EventType.STARTED:
+            try:
+                await asyncio.to_thread(
+                    self._mark_running,
+                    turn.run_id,
+                    _naive(event.timestamp),
+                    turn.handle.resource_id if turn.handle is not None else None,
+                )
+            except Exception as exc:  # noqa: BLE001 - the final save writes the state again
+                logger.warning(
+                    "chat running state not saved",
+                    extra={"run_id": turn.run_id, "error_type": type(exc).__name__},
+                )
+            channel.publish("started", {}, base)
+        elif event.type is EventType.OUTPUT:
+            # Standard error is diagnostics, never part of the reply.
+            if event.stream == "stderr":
+                return
+            delta, reached = collector.append(event.text or "")
+            if reached:
+                # The last piece that still fits, together with the truncation mark.
+                channel.publish("output", {"text": delta or "", "truncated": True}, base)
+            elif delta is not None:
+                channel.publish("output", {"text": delta, "truncated": False}, base)
+        elif event.type is EventType.USAGE:
+            if event.usage is not None:
+                collector.usage_reports.append(event.usage)
+        elif event.type is EventType.ERROR:
+            category = safe_category(event.error_category)
+            if category == "display_truncated":
+                # The Runtime stopped buffering display text; keep reading.
+                if not collector.truncated:
+                    collector.truncated = True
+                    channel.publish("output", {"text": "", "truncated": True}, base)
+                return
+            collector.error = (category, safe_message(category))
+            turn.error_published = True
+            channel.publish("error", {"code": category, "message": collector.error[1]}, base)
+
+    # ----- final result ---------------------------------------------------
+
+    def _submit_failure(self, run_id: str, exc: BaseException) -> TurnOutcome:
+        category = safe_category(getattr(exc, "category", None))
+        if category in {"cli_error", "internal_error"}:
+            category = "submit_failed"
+        return _failed(run_id, category)
+
+    def _outcome(self, run_id: str, result: RunResult, collector: _Collector) -> TurnOutcome:
+        status = result.status.value
+        category: str | None = None
+        message: str | None = None
+        if status == "failed":
+            if collector.error is not None:
+                category, message = collector.error
+            else:
+                category = safe_category(result.error_category)
+                message = safe_message(category)
+        elif status == "timed_out":
+            category, message = "timeout", safe_message("timeout")
+
+        # A reliable complete reply replaces the streamed pieces; it is never appended.
+        if status == "succeeded" and result.text:
+            text, truncated = _clip(result.text, self.cfg.max_reply_bytes)
+        else:
+            # No reliable complete result: keep what was received, with its truncation mark.
+            text, truncated = collector.text, collector.truncated
+        block_code = (
+            "cleanup_unconfirmed"
+            if (status == "failed" and not result.cleanup_confirmed)
+            else None
+        )
+        return TurnOutcome(
+            run_id=run_id,
+            status=status,
+            text=text,
+            truncated=truncated,
+            error_category=category,
+            error_message=message,
+            session_ref=result.session_ref,
+            runtime_run_id=result.run_id,
+            started_at=_naive(result.started_at),
+            ended_at=_naive(result.ended_at) or utc_now(),
+            usage=aggregate_usage(collector.usage_reports, result.usage),
+            resource_ref=result.resource_id,
+            block_code=block_code,
+        )
+
+    async def _complete(
+        self, turn: ActiveTurn, handle: RunHandle | None, outcome: TurnOutcome
+    ) -> None:
+        # Whatever happens below, the display stream must be closed.
+        try:
+            if handle is not None:
+                self._release(handle)
+            saved = await self._persist(outcome)
+        except Exception as exc:  # noqa: BLE001 - still end the stream; state is in memory
+            logger.error(
+                "chat completion failed",
+                extra={"run_id": turn.run_id, "error_type": type(exc).__name__},
+            )
+            self._mark_save_failed(turn)
+            saved = False
+        base = self._base(turn)
+        if saved and outcome.error_category and not turn.error_published:
+            # A failed turn always delivers an error before it ends.
+            turn.channel.publish(
+                "error",
+                {"code": outcome.error_category, "message": outcome.error_message},
+                base,
+            )
+        if outcome.usage.reported and saved:
+            turn.channel.publish("usage", outcome.usage.payload(), base)
+        if not saved:
+            self._mark_save_failed(turn)
+            turn.channel.publish(
+                "error", {"code": "save_failed", "message": safe_message("save_failed")}, base
+            )
+        else:
+            self._finish(turn)
+        turn.channel.publish(
+            "finished",
+            {"status": outcome.status, "saved": saved, "truncated": outcome.truncated},
+            base,
+        )
+        turn.channel.finish()
+
+    def _release(self, handle: RunHandle) -> None:
+        try:
+            handle.release()
+        except runtime_errors.RuntimeError:
+            # The Runtime's own error base (not the builtin): cleanup is
+            # unconfirmed, so the manager keeps the handle for its checks.
+            pass
+
+    async def _persist(self, outcome: TurnOutcome) -> bool:
+        """Write the final result, retrying only the database write."""
+        for attempt in range(1, self.cfg.save_max_attempts + 1):
+            try:
+                await asyncio.to_thread(self._save, outcome)
+                return True
+            except Exception as exc:  # noqa: BLE001 - retried; the CLI is never re-run
+                logger.error(
+                    "chat final save failed",
+                    extra={
+                        "run_id": outcome.run_id,
+                        "error_type": type(exc).__name__,
+                        "error_category": "save_failed",
+                    },
+                )
+                if attempt < self.cfg.save_max_attempts:
+                    await asyncio.sleep(0.25 * attempt)
+        return False
+
+    # ----- stop -----------------------------------------------------------
+
+    async def stop(self, session_id: str) -> dict[str, Any]:
+        """Register a stop request and forward it once to the current handle."""
+        send_now = False
+        turn = await self._active_turn(session_id)
+        if turn is not None:
+            async with self._lock:
+                if self._turns.get(session_id) is turn and not turn.done:
+                    turn.cancel_requested = True
+                    if turn.handle is not None and not turn.cancel_sent:
+                        turn.cancel_sent = True
+                        send_now = True
+                else:
+                    turn = None
+        if turn is None:
+            session = await asyncio.to_thread(self._session_status, session_id)
+            return {
+                "session_id": session["session_id"],
+                "run_id": None,
+                "accepted": False,
+                "status": session["status"],
+            }
+        if send_now and turn.handle is not None:
+            await turn.handle.cancel()
+        return {
+            "session_id": turn.session_id,
+            "run_id": turn.run_id,
+            "accepted": True,
+            "status": "stopping",
+        }
+
+    async def _active_turn(self, session_id: str) -> ActiveTurn | None:
+        turn = self._turns.get(session_id)
+        if turn is None or turn.done:
+            return None
+        if turn.run_id is None:
+            # The send is still being recorded; wait for its run id.
+            await turn.ready.wait()
+        return turn if turn.run_id is not None and not turn.done else None
+
+    async def _publish_handle(self, turn: ActiveTurn, handle: RunHandle) -> None:
+        """Publish the handle and honour a stop that arrived before it existed."""
+        async with self._lock:
+            turn.handle = handle
+            must_cancel = turn.cancel_requested and not turn.cancel_sent
+            if must_cancel:
+                turn.cancel_sent = True
+        if must_cancel:
+            await handle.cancel()
+
+    # ----- coordinator bookkeeping ---------------------------------------
+
+    def _status_override(self, session_id: str) -> str | None:
+        return "save_failed" if session_id in self._save_failed else None
+
+    async def _open(self, session_id: str) -> ActiveTurn:
+        async with self._lock:
+            if session_id in self._turns:
+                raise session_busy("running", None)
+            turn = ActiveTurn(session_id, self._max_events, self._max_bytes)
+            self._turns[session_id] = turn
+            return turn
+
+    def _resolve(self, turn: ActiveTurn, record: TurnRecord | None) -> None:
+        turn.record = record
+        turn.run_id = record.run_id if record is not None else None
+        turn.ready.set()
+        if record is None:
+            current = self._turns.get(turn.session_id)
+            if current is turn:
+                self._turns.pop(turn.session_id, None)
+
+    def _finish(self, turn: ActiveTurn) -> None:
+        turn.done = True
+        current = self._turns.get(turn.session_id)
+        if current is turn:
+            self._turns.pop(turn.session_id, None)
+        self._save_failed.pop(turn.session_id, None)
+
+    def _mark_save_failed(self, turn: ActiveTurn) -> None:
+        turn.done = True
+        current = self._turns.get(turn.session_id)
+        if current is turn:
+            self._turns.pop(turn.session_id, None)
+        self._save_failed[turn.session_id] = turn.run_id or ""
+
+    def _task_done(self, task: asyncio.Task[None]) -> None:
+        self._tasks.discard(task)
+        if task.cancelled():
+            return
+        error = task.exception()
+        if error is not None:
+            logger.error(
+                "chat background task failed",
+                extra={"error_type": type(error).__name__, "error_category": "internal_error"},
+            )
+
+    def _base(self, turn: ActiveTurn) -> dict[str, Any]:
+        return {"session_id": turn.session_id, "run_id": turn.run_id}
+
+
+__all__ = ["ActiveTurn", "ChatService", "chat_config_from"]

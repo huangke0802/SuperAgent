@@ -8,6 +8,10 @@ from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
+# The directory that holds the `app` package: `backend/` in the repository,
+# `/app` in the backend image. Use it (not PROJECT_ROOT) for anything a child
+# process must import; the image does not keep the repository layout.
+APP_ROOT = Path(__file__).resolve().parents[2]
 
 
 class Settings(BaseSettings):
@@ -55,6 +59,18 @@ class Settings(BaseSettings):
     runtime_claude_include_partial_messages: bool = True
     runtime_mock_scenario: str = "success"
     runtime_reaper_interval_seconds: float = Field(default=30.0, gt=0, le=3600)
+
+    # 07 Chat. The identity and the Agent are fixed server-side values for the
+    # trusted single-instance teaching environment; the browser cannot choose them.
+    chat_identity_id: str = Field(default="local-dev", min_length=1, max_length=64)
+    chat_agent_id: str = Field(default="superagent-default", min_length=1, max_length=64)
+    chat_default_title: str = Field(default="新对话", min_length=1, max_length=60)
+    chat_max_message_bytes: int = Field(default=32 * 1024, ge=1, le=1024 * 1024)
+    chat_max_reply_bytes: int = Field(default=1024 * 1024, ge=1024)
+    chat_sse_queue_events: int = Field(default=256, ge=1)
+    chat_sse_queue_bytes: int = Field(default=1024 * 1024, ge=4096)
+    chat_save_max_attempts: int = Field(default=3, ge=1, le=10)
+    chat_heartbeat_seconds: float = Field(default=15.0, gt=0, le=120)
 
     def database_url(self) -> str:
         user = quote_plus(self.db_user)

@@ -30,6 +30,30 @@ services:
       DB_USER: ${DB_USER}
       DB_PASSWORD: ${DB_PASSWORD}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    # `.env` is not handed to the container as a whole (it also holds the host
+    # database port and the root password); these are the settings it may use.
+      RUNTIME_ADAPTER: ${RUNTIME_ADAPTER:-mock}
+      RUNTIME_ENVIRONMENT: ${RUNTIME_ENVIRONMENT:-local}
+      RUNTIME_MOCK_SCENARIO: ${RUNTIME_MOCK_SCENARIO:-success}
+    # Fixed, not taken from `.env`: that value is a host path, and a relative
+    # one would be resolved from the image's idea of a project root, which is `/`.
+      RUNTIME_WORKSPACE_ROOT: /app/.runtime-workspaces
+      RUNTIME_TIMEOUT_SECONDS: ${RUNTIME_TIMEOUT_SECONDS:-120}
+      RUNTIME_ALLOW_ENV_KEYS: ${RUNTIME_ALLOW_ENV_KEYS:-}
+      RUNTIME_ALLOWED_MODEL_IDS: ${RUNTIME_ALLOWED_MODEL_IDS:-}
+      CHAT_IDENTITY_ID: ${CHAT_IDENTITY_ID:-local-dev}
+      CHAT_AGENT_ID: ${CHAT_AGENT_ID:-superagent-default}
+      CHAT_MAX_MESSAGE_BYTES: ${CHAT_MAX_MESSAGE_BYTES:-32768}
+      CHAT_MAX_REPLY_BYTES: ${CHAT_MAX_REPLY_BYTES:-1048576}
+      CHAT_SSE_QUEUE_EVENTS: ${CHAT_SSE_QUEUE_EVENTS:-256}
+      CHAT_SSE_QUEUE_BYTES: ${CHAT_SSE_QUEUE_BYTES:-1048576}
+      CHAT_SAVE_MAX_ATTEMPTS: ${CHAT_SAVE_MAX_ATTEMPTS:-3}
+      CHAT_HEARTBEAT_SECONDS: ${CHAT_HEARTBEAT_SECONDS:-15}
+    volumes:
+      # Keeps CLI session files when the backend container is recreated, so
+      # existing chats can continue. Only used while RUNTIME_WORKSPACE_ROOT
+      # keeps its default (relative to /app).
+      - runtime_workspaces:/app/.runtime-workspaces
     expose:
       - "8000"
     depends_on:
@@ -46,3 +70,4 @@ services:
 
 volumes:
   mysql_data:
+  runtime_workspaces:

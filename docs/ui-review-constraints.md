@@ -8,7 +8,10 @@
 
 截至本文件更新时：
 
-- `tokens.css`、`ui.css`、`fonts.css`、`subtitle-window.css` 均未在 `main.tsx` 引入，`cv-*` class 在页面上不生效。要让本文的控件规则生效，需先在 `main.tsx` 引入 `tokens.css` 和 `ui.css`。
+- `tokens.css` 和 `ui.css` 已在 `main.tsx` 引入（先于 `workspace.css`），`cv-*` class 在页面上生效。`ui.css` 只含 class 选择器，不带元素级重置，不改变存量页面。
+- `fonts.css` 依赖 `@fontsource/ibm-plex-sans`、`@fontsource/ibm-plex-mono`，`package.json` 未声明这两个依赖；引入 `fonts.css` 前必须先安装并声明，否则构建失败。在此之前 `--font-sans` / `--font-mono` 回退到系统字体。
+- `.cv-mono` 原本只在规则里被引用而没有定义，已补在 `ui.css` 末尾（`--font-mono` + `tabular-nums`）。
+- 工作台（`ChatWorkspace.tsx`）是新规则的第一处落地：横幅内的按钮用 `.cv-button`，会话状态用 `.cv-status`，数字用 `.cv-mono`。存量外壳（`.new-chat`、`.send`、`.thread`、气泡）继续使用 `workspace.css` 的黑白变量。
 - `fonts.css` 依赖 `@fontsource/ibm-plex-sans`、`@fontsource/ibm-plex-mono`，`package.json` 未声明这两个依赖；引入 `fonts.css` 前必须先安装并声明，否则构建失败。
 - `subtitle-window.css` 是字幕浮窗样式，本仓库没有使用方，暂不引入。
 - 没有 `src/components/ui`（无 React 封装组件），没有 `/dev/ui-kit`，没有 `check:ui-constraints` 和 `typecheck` 脚本。类型检查由 `npm run build` 中的 `tsc --noEmit` 完成。

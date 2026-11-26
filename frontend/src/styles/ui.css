@@ -4126,3 +4126,9 @@
   justify-content: flex-end;
   gap: 8px;
 }
+
+/* Numbers, durations, IDs and request identifiers. */
+.cv-mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}

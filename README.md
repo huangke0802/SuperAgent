@@ -1,6 +1,6 @@
 # super-agent-python 应用平台
 
-“搭起控制面”的 Python 项目初始化与插件化 CLI Runtime。第 05 节实现浏览器 → Python → MySQL 的最小真实链路：FastAPI 存活/就绪接口、SQLAlchemy 与 Alembic 迁移、工作台页面外壳和单机 Docker Compose 部署。第 06 节在进程内加入运行管理器、Mock/Claude CLI 适配与 Local/Docker 执行插件。仓库不实现账号、Chat、任务表、SSE、自建 Agent Loop 或模型 API 适配器；Mock 输出只是测试数据，不展示伪造的真实成果或用量。
+“搭起控制面”的 Python 项目初始化与插件化 CLI Runtime。第 05 节实现浏览器 → Python → MySQL 的最小真实链路：FastAPI 存活/就绪接口、SQLAlchemy 与 Alembic 迁移、工作台页面外壳和单机 Docker Compose 部署。第 06 节在进程内加入运行管理器、Mock/Claude CLI 适配与 Local/Docker 执行插件。第 07 节在工作台接入对话：会话与消息存入 MySQL，每次发送创建一个 Chat Run 并交给 Runtime 执行，回复经 SSE 逐段显示，可停止，刷新后从数据库读取历史。仓库不实现账号、任务表、自建 Agent Loop 或模型 API 适配器；Mock 输出只是测试数据，不展示伪造的真实成果或用量。
 
 ## 技术栈与目录
 
@@ -17,17 +17,19 @@
 ```text
 .
 ├── backend/
-│   ├── app/                    # main.py、api/、core/、db/、runtime/
-│   │   └── runtime/            # 契约、管理器、适配器、环境插件、Mock CLI、演示
+│   ├── app/                    # main.py、api/、core/、db/、runtime/、chat/
+│   │   ├── runtime/            # 契约、管理器、适配器、环境插件、Mock CLI、演示
+│   │   └── chat/               # 对话服务、SSE 队列、存储、用量、运维工具
 │   ├── migrations/             # Alembic 迁移
-│   ├── tests/                  # 接口、协议与 Runtime 测试
+│   ├── tests/                  # 接口、协议、Runtime 与对话测试
 │   ├── alembic.ini
 │   ├── pyproject.toml
 │   ├── uv.lock
 │   ├── Dockerfile
 │   └── runtime.Dockerfile      # 轻量 Mock Runtime 镜像
 ├── frontend/
-│   ├── src/                    # 页面、路由、API 请求与样式
+│   ├── src/                    # 页面、组件、API 请求（含 SSE 解析）与样式
+│   ├── tests/                  # SSE 解析与请求层的 Node 内置测试
 │   ├── public/                 # 课程 Demo 的标识资源
 │   ├── index.html
 │   ├── package.json
@@ -90,10 +92,16 @@ curl -i http://127.0.0.1:8000/api/v1/health/ready
 
 ```bash
 cd backend && uv run pytest -q
-cd frontend && npm ci && npm run build
+cd frontend && npm ci && npm run build && npm test
 ```
 
-后端测试覆盖存活/就绪两种数据库状态、统一错误结构（404、422、500）、请求标识与响应头一致、日志字段，以及数据库不可用时应用仍可响应。测试使用内存中的桩会话，不连接业务数据库。Alembic 迁移针对空数据库执行，`system_metadata.key` 唯一；再次执行 `upgrade head` 应无新增迁移。
+`npm run build` 先执行 `tsc --noEmit` 再打包，类型检查包含在内；`npm test` 使用 Node 内置测试运行器，覆盖 SSE 分片解析与请求层。
+
+后端测试覆盖存活/就绪两种数据库状态、统一错误结构（404、422、500）、请求标识与响应头一致、日志字段，以及数据库不可用时应用仍可响应。这部分测试使用内存中的桩会话，不连接业务数据库。Alembic 迁移针对空数据库执行，`system_metadata.key` 唯一；再次执行 `upgrade head` 应无新增迁移。
+
+对话测试需要真实的 MySQL（行锁、JSON、MEDIUMTEXT 和迁移都无法用 SQLite 代替）。它们在同一台服务器上使用独立的 `superagent_chat_test` 库：每次运行先清空所有表并从零迁移，结束后再次清空，库本身保留。代码拒绝在任何不以 `_test` 结尾的库上运行，不会读写 `superagent`。服务器不可达时这些测试显示为跳过而不是通过；如需用其他库，设置 `CHAT_TEST_DATABASE_URL`。
+
+对话测试覆盖：迁移与关系、404/422/409、`accepted` 先入队再启动、多段输出与最终结果不重复、Local 续聊与各类拒绝、同一会话并发只创建一组消息、断线后后台继续保存且只有一个 Runtime 读取者、输出与队列上限、UTF-8 截断边界、慢读客户端、启动/执行失败、超时、句柄返回前的取消、清理未确认、最终保存失败与最多 3 次重试、重启后的恢复与解除阻止，以及用量的累计、增量与未知值。
 
 ## Docker Compose 部署
 
@@ -210,6 +218,142 @@ cd backend && RUN_DOCKER_INTEGRATION=1 uv run pytest tests/test_runtime_docker.p
 
 自动化测试覆盖分片解析、慢消费者与有界缓冲（先到输出保留、后到输出丢弃）、stdout/stderr 顺序、启动失败、非零退出、退出码与缺失原因、重复等待与单消费者、Local 会话存在与缺失、取消/超时/竞争/清理未确认/重试清理、配置与路径校验、Docker 清理确认三态，以及 Claude 协议映射、错误结果、未知事件、缺失字段、单条记录上限和用量去重。
 
+## 对话（第 07 节）
+
+工作台可以新建或选择对话、发送消息、逐段看到回复、停止执行，刷新后从数据库读取历史。回复来自第 06 节的 Runtime，默认用 Mock CLI 和 Local 环境；Mock 的输出与用量都是测试数据，页面会标注“测试数据”。
+
+本课按单实例运行，使用服务端配置的固定身份（`CHAT_IDENTITY_ID`）和固定 Agent（`CHAT_AGENT_ID`），只适用于受信任的教学环境。身份、Agent、CLI、模型、环境和工作区都由服务端决定，浏览器不能指定程序、路径、环境变量或凭据。
+
+### 启动与迁移
+
+- 本机：按“本地开发”执行即可。`alembic upgrade head` 现在依次执行 `0001`（系统元数据）和 `0002`（`chat_sessions`、`chat_runs`、`chat_messages`、`chat_usage`）。迁移与应用启动分离，启动后端不会自动建表。
+- Compose：按“Docker Compose 部署”执行。Compose 只把数据库、日志以及下面列出的 Runtime 和 Chat 变量传给后端容器，不会把整个 `.env` 交给容器（其中有宿主机端口和 root 密码）。会话工作区放在命名卷 `runtime_workspaces`，后端容器重建后已有对话仍可续聊；`docker compose down -v` 会连同它一起删除。
+
+### 接口
+
+普通响应沿用统一结构，只有发送接口在校验通过后返回 `text/event-stream`。
+
+| 方法与路径 | 成功时的 `data` |
+| --- | --- |
+| `POST /api/v1/chat/sessions` | `session_id`、`title`、`status`、`created_at` |
+| `GET /api/v1/chat/sessions` | `sessions` 数组：`session_id`、`title`、`status`、`updated_at`、`error` |
+| `GET /api/v1/chat/sessions/{session_id}/messages` | `session_id`、`status`、`error`、`messages` |
+| `POST /api/v1/chat/sessions/{session_id}/messages` | 事件流，见下一节 |
+| `POST /api/v1/chat/sessions/{session_id}/stop` | `session_id`、`run_id`、`accepted`、`status` |
+
+- 会话状态为 `idle`、`running`、`save_failed`、`blocked`。本轮 Chat Run 处于 `pending` 时，会话同样显示为 `running`。
+- 无会话返回 `404`；空白或超过长度上限的消息返回 `422`；同一会话正在运行或已被阻止返回 `409`，错误码分别是 `SESSION_RUNNING`、`SESSION_BLOCKED`、`SESSION_SAVE_FAILED`。
+- 没有运行可停止时返回 `run_id=null`、`accepted=false`。停止被受理不表示 CLI 已退出，以事件流的 `finished` 或历史为准。
+- 新建会话的标题是默认值“新对话”，发送第一条消息后更新为消息开头。页面重新打开时进入最近使用过的对话。
+
+### 事件流
+
+发送接口用 `fetch` POST 读取，每条事件包含 `type`、`session_id`、`run_id`、`sequence`、`data`，事件名与 `type` 一致，`run_id` 是 Chat Run ID。
+
+| 事件 | 含义 |
+| --- | --- |
+| `accepted` | 消息已保存，本轮已登记；不代表 CLI 已启动 |
+| `started` | CLI 已启动。启动失败不会发送它 |
+| `output` | `text`、`truncated`：追加文本，或提示已截断 |
+| `usage` | 可选。缺失的值为 `null`，页面不会把未知用量显示成 0 |
+| `error` | `code`、`message`：脱敏后的错误，已收到的回复保留 |
+| `finished` | `status`、`saved`、`truncated`。保存失败时仍会发送，且 `saved=false` |
+
+连接空闲时每 `CHAT_HEARTBEAT_SECONDS` 秒发送一条注释帧（`: keep-alive`）。
+
+断开连接、切换会话或关闭页面只取消展示订阅，不取消后台运行；只有后台任务读取 Runtime 事件。重新打开页面只查询已保存的消息和状态，不会接回原来的事件流，也不自动重发。
+
+### 配置与上限
+
+| 变量 | 默认值 | 作用 |
+| --- | --- | --- |
+| `CHAT_IDENTITY_ID` | `local-dev` | 服务端固定的身份标识 |
+| `CHAT_AGENT_ID` | `superagent-default` | 服务端固定的 Agent 引用 |
+| `CHAT_MAX_MESSAGE_BYTES` | `32768` | 单条消息上限 |
+| `CHAT_MAX_REPLY_BYTES` | `1048576` | 回复保存与展示的上限（1 MiB），在 UTF-8 字符边界截断 |
+| `CHAT_SSE_QUEUE_EVENTS` | `256` | 每条事件流的展示队列最多排队的事件数 |
+| `CHAT_SSE_QUEUE_BYTES` | `1048576` | 展示队列最多排队的字节数 |
+| `CHAT_SAVE_MAX_ATTEMPTS` | `3` | 最终保存失败时的最多写入次数 |
+| `CHAT_HEARTBEAT_SECONDS` | `15` | 事件流空闲心跳间隔 |
+
+展示队列有明确上限。客户端读取太慢导致队列放不下时，这条事件流会被断开，后台继续读取 CLI 直到拿到结束、会话引用和用量，并照常保存；页面提示连接异常，刷新后可看到最终结果。一轮的执行时间上限是 `RUNTIME_TIMEOUT_SECONDS`。
+
+### 故障处理
+
+| 情况 | 处理 |
+| --- | --- |
+| 启动或执行失败 | 更新原 Run 和回复，保留用户消息与已收到的文本，发送 `error` 和 `finished` |
+| 最终保存失败 | 发送 `error.code=save_failed` 和 `finished.saved=false`；在内存中记下失败标记并阻止该会话继续发送，只重试写数据库，不重跑 CLI |
+| Runtime 返回 `cleanup_unconfirmed` | 会话置为 `blocked`，不能继续发送 |
+| 服务重启 | 遗留的 `pending` / `running` 记为 `failed / service_interrupted`，保留已存内容，不重跑，也不恢复未保存的回复 |
+
+内存中的保存失败标记在重启后丢失，只适用于本课的单实例部署。
+
+### 续聊规则
+
+每个会话使用服务端生成的工作区。首次发送会启动新的 CLI 会话；之后每一轮把实际的会话引用交给 Runtime 恢复，Runtime 返回句柄后才把它的 ID 写入 Chat Run。
+
+| 情况 | 结果 |
+| --- | --- |
+| CLI 已启动但没有可恢复的引用 | `409 RESUME_REFERENCE_MISSING`，保留历史，不悄悄新开 CLI 会话 |
+| 恢复失败、CLI 类型或执行环境改变 | 明确的错误，保留历史；环境标识由适配器、执行环境和工作区根目录组成 |
+| 当前环境不支持恢复（例如 06 的 Docker 临时容器） | `409 RESUME_UNSUPPORTED`，不回退到 Local |
+
+手动新建对话不继承旧上下文。页面能显示历史，不代表 CLI 读过这些消息。
+
+### 被阻止的会话
+
+无法确认旧进程或容器已退出时，会话保持 `blocked`。不要只改数据库状态来绕过检查，使用运维工具先核对资源，再解除：
+
+```bash
+# 本机（在 backend 目录）
+uv run python -m app.chat.maintenance list
+uv run python -m app.chat.maintenance check <session_id>
+uv run python -m app.chat.maintenance unblock <session_id>
+
+# Compose
+docker compose exec backend python -m app.chat.maintenance list
+```
+
+`check` 显示该会话最后一次运行对应的资源是否已不存在；`unblock` 只在资源确认已结束后才解除。解除后历史保留；如果 CLI 上下文已经丢失，请新建对话。
+
+### 本机 Mock、Compose Mock 与真实 CLI
+
+- **本机 Mock**：默认配置。CLI 是本机 Python 进程，继承当前用户权限，不做隔离；工作区在仓库根目录的 `.runtime-workspaces`。
+- **Compose Mock**：`RUNTIME_ADAPTER=mock`、`RUNTIME_ENVIRONMENT=local` 的“Local”指后端容器内部，不是宿主机，不能借此调用宿主机上的程序。工作区固定在容器的 `/app/.runtime-workspaces`（命名卷）。在 Docker 插件环境下运行对话需要先按第 06 节准备 Mock 镜像，本课没有新增 Docker Socket 挂载，也没有放开网络。
+- **真实 CLI**：需要显式配置、账号授权和费用范围，条件见“Claude Code 适配”。后端镜像里没有安装 Claude Code，Compose 下不能直接使用；本机安装了也不等于已授权。
+
+### 代理与事件流
+
+- Vite 开发服务器把 `/api` 原路径代理到本机 `8000` 端口，事件流逐段到达。
+- Nginx 对 `/api/` 关闭了响应缓冲（`proxy_buffering off`、`proxy_cache off`），读取超时为 300 秒，长于一整轮 CLI 运行加上停止等待和最终保存的时间。之前的 10 秒超时会在空闲 10 秒后切断事件流。
+
+### 验证记录（2026-11-26）
+
+自动化测试：后端 `69 passed, 4 skipped`（跳过的是需要 Docker Engine 与 Mock 镜像的容器契约测试）；前端 `npm run build` 通过，`npm test` 23 项通过。
+
+真实服务与真实 MySQL（独立库，未使用 `superagent`）：
+
+- 本机 `uvicorn` + `curl`：新建、发送（事件逐条到达）、同一对话第二轮（两轮使用同一个 CLI 会话引用，4 条消息、2 条用量记录）、`404`、`422`、无运行时停止、运行中再次发送返回 `409`、不同会话并行、停止后状态为 `cancelled` 并保留已收文本、客户端断开后后台继续运行并保存结果。
+- 浏览器（无头 Chromium）经 Vite：首次打开、发送、停止、生成中刷新后显示“后台生成”横幅并从横幅停止、切换会话查看失败记录、注入的 HTML 与脚本按纯文本渲染。
+- Compose（独立项目名、独立数据卷）：空库迁移、经 Nginx 逐段转发、两轮续聊、后端容器重建后续聊、失败过的对话再次发送返回 `409`、事件流空闲 17 秒后心跳帧仍能穿过 Nginx 且停止生效。
+
+未执行：
+
+- 真实 Claude Code：本机存在 `claude` 程序，但没有账号授权与费用确认，本轮没有发起真实调用。
+- Docker 插件环境下的对话：需要先构建 Mock 镜像，未验证。
+- 保存失败、`blocked` 与服务重启恢复：只在自动化测试中用受控故障验证过，没有在真实服务上复现；`unblock` 只验证了 `list` 在无阻止会话时的输出。
+- 慢客户端导致展示队列断开：只在自动化测试中验证。
+- Compose 下的浏览器操作：只验证了静态资源加载和接口经 Nginx 的转发，没有在浏览器里走完整流程。
+
+开发库 `superagent` 当前已处于 `0002`，聊天表为空，再执行 `alembic upgrade head` 不会产生新的迁移。
+
+### 已知限制
+
+- 不支持多实例、持久任务恢复、跨环境续聊、实时流重订阅和事件重放。
+- 没有请求幂等键：连接在收到 `accepted` 之前断开时，页面先查询历史再由用户决定是否重发，重复发送不会自动去重。
+- 回复按纯文本渲染，不解析 Markdown。
+
 ## 约定与限制
 
 - 业务接口统一返回 `code`、`message`、`data` 和 `request_id`；`request_id` 由服务端生成，同时写入 `X-Request-ID` 响应头和 JSON 结构化日志。客户端传入的同名请求头不会被信任。
@@ -218,5 +362,5 @@ cd backend && RUN_DOCKER_INTEGRATION=1 uv run pytest tests/test_runtime_docker.p
 - 工作台的输入、Agent 选择、资料上传、任务提交，任务与工作成果列表，管理页面中的用户、Agent、模型、用量均为占位入口，标注“后续实现/尚未实现”。
 - Runtime 仅在本机进程内管理运行句柄，重启后不恢复旧 CLI 进程；local 继承宿主机权限、不提供隔离，docker 容器也不是强隔离边界。
 - 用户目标默认通过标准输入传给 CLI，避免出现在进程列表和日志；若后续适配器必须使用命令行参数，应单独记录进程列表与日志泄露风险。
-- 当前不引入 ClickHouse、Redis、消息队列、向量数据库或 Agent 编排框架，也不实现 HTTP 运行接口、SSE、聊天存储、任务表、排队、后台调度和模型 API 调用；这些留给后续课程。
+- 当前不引入 ClickHouse、Redis、消息队列、向量数据库或 Agent 编排框架，也不实现 HTTP 运行接口、任务表、排队、后台调度和模型 API 调用；这些留给后续课程。
 - 架构图里出现的 Codex 只是扩展位，没有注册占位插件；本版只有 `mock` 与 `claude` 两个显式登记的适配器。

@@ -5,7 +5,7 @@ import json
 import sys
 from typing import Any
 
-from app.core.config import PROJECT_ROOT
+from app.core.config import APP_ROOT
 
 from ..contracts import (
     AdapterCapabilities,
@@ -57,9 +57,7 @@ class MockAdapter(AgentAdapter):
         if request.model_id:
             args.extend(["--model-id", request.model_id])
         env = whitelist_env(self.config)
-        env["PYTHONPATH"] = (
-            "/app" if environment_name == "docker" else str(PROJECT_ROOT / "backend")
-        )
+        env["PYTHONPATH"] = "/app" if environment_name == "docker" else str(APP_ROOT)
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         env["PYTHONUNBUFFERED"] = "1"
         return LaunchSpec(
