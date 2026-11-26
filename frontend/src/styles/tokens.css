@@ -1,0 +1,185 @@
+:root {
+  /* Primary scale: surfaces use 100-300, filled actions use 700-900. */
+  --primary-100: #ededfb;
+  /* 浮窗平铺选项的 hover 底：比选中底 --primary-100 更浅的浅紫 */
+  --primary-050: color-mix(in srgb, var(--primary-100) 60%, var(--bg-card));
+  --primary-200: #e0e0f7;
+  --primary-300: #cfcff2;
+  --primary-700: #5b5bd6;
+  --primary-800: #4646bd;
+  --primary-900: #383899;
+
+  /* Backward-compatible aliases from the product UI specification. */
+  --primary: #5b5bd6;
+  --primary-light: #c2c2f2;
+  --primary-bg: #e6e6fb;
+  --primary-hover: #4646bd;
+  --primary-dark: #383899;
+
+  --bg-page: #f7fafd;
+  --bg-card: #ffffff;
+  --bg-zone: #f4f4fc;
+  --bg-mint: #d4e9ee;
+  /* Department (sky) soft surface: matches the department tag background. */
+  --bg-sky: #f0f9ff;
+
+  --border-light: #e2ebf2;
+  --border-normal: #c9d7e2;
+
+  --text-head: #192033;
+  --text-body: #404860;
+  --text-aux: #707a99;
+  --text-disabled: #aab2cc;
+
+  --subtitle-window-bg: #000000;
+  --subtitle-window-text: #ffffff;
+  --subtitle-window-unstable-text: #d1d5db;
+
+  /* Legacy realtime speaker cyan-500: matches TAPD 1025581 reference RGB(0,184,219). */
+  --realtime-speaker-initial: #00b8db;
+
+  --color-info: #4646bd;
+  --bg-info: #e6e6fb;
+  --color-success: #339496;
+  --bg-success: #e6f5f6;
+  --success-100: #e6f5f6;
+  --success-200: #d2ecec;
+  /* Meeting minutes document surfaces aligned with the legacy standard renderer. */
+  --minutes-discussion-surface: #f8fbff;
+  --minutes-discussion-heading: #eff6ff;
+  --minutes-discussion-border: #bfdbfe;
+  --minutes-discussion-divider: #dbeafe;
+  --minutes-decision-surface: #f7fef9;
+  --minutes-decision-heading: #f0fdf4;
+  --minutes-decision-border: #86efac;
+  --minutes-decision-marker: #dcfce7;
+  --minutes-decision-marker-text: #15803d;
+  --minutes-action-surface: #f8fbff;
+  --minutes-action-heading: #eff6ff;
+  --minutes-action-border: #93c5fd;
+  --minutes-action-marker: #dbeafe;
+  --minutes-action-marker-text: #2563eb;
+  /* Five reusable light palettes for standard and user-authored minutes modules. */
+  --minutes-palette-1-surface: var(--minutes-discussion-surface);
+  --minutes-palette-1-heading: var(--minutes-discussion-heading);
+  --minutes-palette-1-border: var(--minutes-discussion-border);
+  --minutes-palette-1-divider: var(--minutes-discussion-divider);
+  --minutes-palette-1-marker: #dbeafe;
+  --minutes-palette-1-marker-text: #2563eb;
+  --minutes-palette-2-surface: var(--minutes-decision-surface);
+  --minutes-palette-2-heading: var(--minutes-decision-heading);
+  --minutes-palette-2-border: var(--minutes-decision-border);
+  --minutes-palette-2-divider: #dcfce7;
+  --minutes-palette-2-marker: var(--minutes-decision-marker);
+  --minutes-palette-2-marker-text: var(--minutes-decision-marker-text);
+  --minutes-palette-3-surface: var(--minutes-action-surface);
+  --minutes-palette-3-heading: var(--minutes-action-heading);
+  --minutes-palette-3-border: var(--minutes-action-border);
+  --minutes-palette-3-divider: #dbeafe;
+  --minutes-palette-3-marker: var(--minutes-action-marker);
+  --minutes-palette-3-marker-text: var(--minutes-action-marker-text);
+  --minutes-palette-4-surface: #fbfaff;
+  --minutes-palette-4-heading: #f5f3ff;
+  --minutes-palette-4-border: #c4b5fd;
+  --minutes-palette-4-divider: #ede9fe;
+  --minutes-palette-4-marker: #ede9fe;
+  --minutes-palette-4-marker-text: #6d28d9;
+  --minutes-palette-5-surface: #fffdf7;
+  --minutes-palette-5-heading: #fff8e8;
+  --minutes-palette-5-border: #f2cf8f;
+  --minutes-palette-5-divider: #fce7b2;
+  --minutes-palette-5-marker: #fef3c7;
+  --minutes-palette-5-marker-text: #a16207;
+  --account-enabled-bg: #ecfdf5;
+  --account-enabled-dot: #34d399;
+  --account-enabled-text: #059669;
+  --voiceprint-action-bg: #dcfce7;
+  --voiceprint-action-bg-hover: #bbf7d0;
+  --voiceprint-action-text: #15803d;
+  --term-import-action-bg: #ecfdf5;
+  --term-import-action-border: #d1fae5;
+  --term-import-action-text: #047857;
+  --color-warning: #d49038;
+  --bg-warning: #fff7e0;
+  --color-danger: #bb3838;
+  --bg-danger: #fdeeee;
+  --danger-100: #fdeeee;
+  --danger-200: #fad9d9;
+
+  --r-sm: 7px;
+  --r-md: 9px;
+  --r-lg: 12px;
+  --r-xl: 14px;
+  --r-full: 999px;
+
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 20px;
+  --sp-6: 24px;
+  --sp-8: 32px;
+
+  --shadow-1: 0 1px 3px rgba(25, 32, 51, 0.05);
+  --shadow-md: 0 4px 12px rgba(25, 32, 51, 0.08);
+  --shadow-2: 0 2px 4px rgba(16, 24, 40, 0.06), 0 12px 28px rgba(16, 24, 40, 0.12);
+  --shadow-3: 0 20px 60px rgba(25, 32, 51, 0.15);
+
+  --font-sans: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji";
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  --font-page-title: 700 22px / 1.25 var(--font-sans);
+  --font-section-title: 700 16px / 1.4 var(--font-sans);
+  --font-module-title: 700 14px / 1.45 var(--font-sans);
+  --font-body: 400 13px / 1.5 var(--font-sans);
+  --font-control: 700 12.5px / 1.2 var(--font-sans);
+  --font-caption: 400 12px / 1.45 var(--font-sans);
+  --font-micro: 400 11px / 1.35 var(--font-sans);
+
+  --control-h-sm: 30px;
+  --control-h-md: 34px;
+  --control-h-lg: 40px;
+  --control-ring: 0 0 0 3px var(--primary-100);
+
+  --admin-shell-bg: #ededfb;
+  --admin-nav-text: #6b7280;
+  --admin-nav-icon: #9ca3af;
+  --admin-nav-hover-bg: #eef2ff;
+  --admin-nav-hover-text: #4f46e5;
+  --admin-nav-active-bg: #e8ebff;
+  --admin-nav-active-text: #4338ca;
+  --admin-manage-accent: oklch(70.4% 0.191 22.216);
+  --admin-proto-text-strong: #111827;
+  --admin-proto-text: #374151;
+  --admin-proto-text-muted: #6b7280;
+  --admin-proto-text-soft: #9ca3af;
+  --admin-proto-text-faint: #c4c9d4;
+  --admin-proto-line: #e9ebf0;
+  --admin-proto-line-soft: #f5f5f7;
+  --admin-proto-surface: #f9fafb;
+  --admin-proto-indigo-strong: #4f46e5;
+  --admin-proto-indigo-mid: #818cf8;
+  --admin-proto-indigo-soft: #c4b5fd;
+  --admin-proto-indigo-faint: #e0e7ff;
+  --admin-proto-warning-bg: #fff7ed;
+  --admin-proto-warning-line: #fed7aa;
+  --admin-proto-warning-text: #9a3412;
+  --admin-proto-warning-chip-bg: #fef3c7;
+  --admin-proto-warning-chip-text: #92400e;
+  --admin-proto-danger-bg: #fef2f2;
+  --admin-proto-danger-line: #fecaca;
+  --admin-proto-danger-text: #991b1b;
+  --admin-proto-success-chip-bg: #d1fae5;
+  --admin-proto-success-chip-text: #065f46;
+  --admin-proto-role-user-bg: #dbeafe;
+  --admin-proto-role-user-text: #1e40af;
+}
+
+html {
+  font-family: var(--font-sans);
+}
+
+.cv-mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
