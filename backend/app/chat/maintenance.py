@@ -1,9 +1,13 @@
 """Operator tool for blocked chats.
 
 A session is blocked when a run ended with cleanup unconfirmed, or when the
-service restarted while a CLI was running. Unblocking is only allowed after this
-tool has confirmed that the old process or container is gone; changing the row
-by hand bypasses that check and must not be done.
+service restarted after a run had been handed to the Runtime. Unblocking is only
+allowed after this tool has confirmed that the old process or container is gone;
+changing the row by hand bypasses that check and must not be done.
+
+With no resource recorded for the run the tool cannot confirm anything. It then
+refuses, also with its exit code, and the chat stays blocked: its history remains
+readable, and continuing needs a new chat.
 
     uv run python -m app.chat.maintenance list
     uv run python -m app.chat.maintenance check <session_id>
@@ -39,9 +43,18 @@ def _last_run_resource(session_id: str) -> tuple[str | None, str | None]:
 
 
 def resource_state(resource_ref: str | None) -> tuple[str, str]:
-    """Return ("gone" | "running" | "unknown", detail)."""
+    """Return ("gone" | "running" | "unknown", detail).
+
+    `gone` is only ever returned from positive evidence that the process or
+    container no longer exists. With nothing recorded there is no such evidence,
+    so the answer is `unknown`, never `gone`.
+    """
     if not resource_ref:
-        return "gone", "no process or container was recorded for the last run"
+        return (
+            "unknown",
+            "no process or container was recorded for the last run, so the tool "
+            "cannot confirm that the old CLI has exited",
+        )
     kind, _, name = resource_ref.partition(":")
     if kind == "pid":
         if not name.isdigit():
@@ -84,6 +97,11 @@ def unblock(session_id: str) -> str:
     resource_ref, _ = _last_run_resource(session_id)
     state, detail = resource_state(resource_ref)
     if state != "gone":
+        if state == "unknown":
+            return (
+                f"REFUSED: {detail}. Verify it by hand outside this tool; if the old "
+                "CLI may still be running, leave the chat blocked and start a new one."
+            )
         return f"REFUSED: {detail}. Stop the old resource first, then retry."
     with db_session.SessionLocal() as db, db.begin():
         session = db.get(ChatSession, session_id)
@@ -130,8 +148,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     if args.command == "check":
         return 0
-    print(unblock(args.session_id))
-    return 0
+    result = unblock(args.session_id)
+    print(result)
+    # A refusal must fail the command: a script must not read it as a success.
+    return 1 if result.startswith("REFUSED") else 0
 
 
 if __name__ == "__main__":

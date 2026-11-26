@@ -365,9 +365,36 @@ def _resume_reference(session: ChatSession, cfg: ChatConfig) -> str | None:
     return session.cli_session_id
 
 
+def mark_submitted(db, run_id: str, submitted_at: datetime) -> None:  # noqa: ANN001
+    """Write-ahead record, made before the run is handed to the Runtime.
+
+    If this cannot be written, the run is not submitted at all. That is what
+    lets startup recovery tell "never handed over" from "a CLI may be alive".
+    """
+    run = db.get(ChatRun, run_id)
+    if run is None or run.status != "pending" or run.submitted_at is not None:
+        raise LookupError("chat run is not awaiting submission")
+    run.submitted_at = submitted_at
+
+
+def attach_runtime(
+    db, run_id: str, runtime_run_id: str, resource_ref: str | None  # noqa: ANN001
+) -> None:
+    """Associate the Runtime's own ids as soon as its handle exists.
+
+    The run is still `pending`: only the CLI's `started` makes it `running`.
+    """
+    run = db.get(ChatRun, run_id)
+    if run is None or run.status not in RUNNING_STATUSES:
+        return
+    run.runtime_run_id = runtime_run_id
+    if resource_ref:
+        run.resource_ref = resource_ref
+
+
 def mark_running(
-    db, run_id: str, started_at: datetime, resource_ref: str | None
-) -> None:  # noqa: ANN001
+    db, run_id: str, started_at: datetime, resource_ref: str | None  # noqa: ANN001
+) -> None:
     """Record that the CLI has started; only now does a pending run become running.
 
     The resource reference is stored immediately so that, after a restart, an
@@ -378,7 +405,8 @@ def mark_running(
         return
     run.status = "running"
     run.started_at = started_at
-    run.resource_ref = resource_ref
+    if resource_ref:
+        run.resource_ref = resource_ref
     session = db.get(ChatSession, run.session_id)
     if session is not None:
         session.cli_launch_state = "started"
@@ -400,10 +428,14 @@ def save_final(db, outcome: TurnOutcome) -> None:  # noqa: ANN001
     run.truncated = outcome.truncated
     run.error_category = outcome.error_category
     run.error_message = outcome.error_message
-    run.runtime_run_id = outcome.runtime_run_id
+    # An outcome without ids (a failure before or outside the Runtime) must not
+    # erase what was associated earlier: the operator tool needs the resource.
+    if outcome.runtime_run_id:
+        run.runtime_run_id = outcome.runtime_run_id
+    if outcome.resource_ref:
+        run.resource_ref = outcome.resource_ref
     run.started_at = outcome.started_at
     run.ended_at = outcome.ended_at
-    run.resource_ref = outcome.resource_ref
 
     if message is not None:
         if outcome.text is not None:
@@ -467,7 +499,10 @@ def recover_interrupted(db) -> dict[str, int]:  # noqa: ANN001
     counts = {"failed": 0, "blocked": 0}
     now = utc_now()
     for run in db.scalars(statement):
-        started = run.status == "running"
+        # A run handed to the Runtime may have a live CLI behind it, even if its
+        # `running` state was never saved; one never handed over cannot. Runs
+        # marked running before `submitted_at` existed count as handed over.
+        submitted = run.submitted_at is not None or run.status == "running"
         run.status = "failed"
         run.error_category = "service_interrupted"
         run.error_message = SAFE_MESSAGES["service_interrupted"]
@@ -481,7 +516,7 @@ def recover_interrupted(db) -> dict[str, int]:  # noqa: ANN001
         if session is not None:
             if session.current_run_id == run.id:
                 session.current_run_id = None
-            if started:
+            if submitted:
                 # The old process may still be alive; it must be checked first.
                 session.status = "blocked"
                 session.blocked_code = "service_interrupted_unconfirmed"

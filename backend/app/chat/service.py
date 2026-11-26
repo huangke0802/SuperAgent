@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
 
@@ -31,9 +32,11 @@ from .storage import (
     create_session,
     get_session,
     iso,
+    attach_runtime,
     list_sessions,
     load_messages,
     mark_running,
+    mark_submitted,
     message_payload,
     recover_interrupted,
     resume_environment_key,
@@ -253,6 +256,14 @@ class ChatService:
         with db_session.SessionLocal() as db, db.begin():
             mark_running(db, run_id, started_at, resource_ref)
 
+    def _mark_submitted(self, run_id: str, submitted_at: datetime) -> None:
+        with db_session.SessionLocal() as db, db.begin():
+            mark_submitted(db, run_id, submitted_at)
+
+    def _attach(self, run_id: str, handle: RunHandle) -> None:
+        with db_session.SessionLocal() as db, db.begin():
+            attach_runtime(db, run_id, handle.run_id, handle.resource_id)
+
     def _save(self, outcome: TurnOutcome) -> None:
         with db_session.SessionLocal() as db, db.begin():
             self._save_fn(db, outcome)
@@ -328,6 +339,14 @@ class ChatService:
                 model_id=self.cfg.model_id,
                 request_id=record.request_id,
             )
+            # Write-ahead: the run is handed over only once the database says so.
+            # Otherwise a restart could not tell it from a run whose CLI is alive.
+            submitted = await self._retry(
+                turn.run_id, "submitted", lambda: self._mark_submitted(turn.run_id, utc_now())
+            )
+            if not submitted:
+                await self._complete(turn, None, _failed(turn.run_id, "save_failed"))
+                return
             try:
                 handle = await self.runtime.submit(request)
             except asyncio.CancelledError:
@@ -346,6 +365,11 @@ class ChatService:
                 await self._complete(turn, None, outcome)
                 return
             await self._publish_handle(turn, handle)
+            # The Runtime's own id is associated now; the run stays `pending`
+            # until the CLI reports that it has started.
+            await self._retry(
+                turn.run_id, "attached", lambda: self._attach(turn.run_id, handle)
+            )
 
             try:
                 async for event in handle.events():
@@ -388,7 +412,9 @@ class ChatService:
                     _naive(event.timestamp),
                     turn.handle.resource_id if turn.handle is not None else None,
                 )
-            except Exception as exc:  # noqa: BLE001 - the final save writes the state again
+            except Exception as exc:  # noqa: BLE001
+                # The final save writes the state again. Should the service die
+                # before that, `submitted_at` already keeps the chat blocked.
                 logger.warning(
                     "chat running state not saved",
                     extra={"run_id": turn.run_id, "error_type": type(exc).__name__},
@@ -516,15 +542,21 @@ class ChatService:
 
     async def _persist(self, outcome: TurnOutcome) -> bool:
         """Write the final result, retrying only the database write."""
+        return await self._retry(outcome.run_id, "final", lambda: self._save(outcome))
+
+    async def _retry(self, run_id: str, write: str, action: Callable[[], None]) -> bool:
+        """Run one database write, retrying a few times. Whatever produced its
+        data is never redone."""
         for attempt in range(1, self.cfg.save_max_attempts + 1):
             try:
-                await asyncio.to_thread(self._save, outcome)
+                await asyncio.to_thread(action)
                 return True
             except Exception as exc:  # noqa: BLE001 - retried; the CLI is never re-run
                 logger.error(
-                    "chat final save failed",
+                    "chat write failed",
                     extra={
-                        "run_id": outcome.run_id,
+                        "run_id": run_id,
+                        "write": write,
                         "error_type": type(exc).__name__,
                         "error_category": "save_failed",
                     },

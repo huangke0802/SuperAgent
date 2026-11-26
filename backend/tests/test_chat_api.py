@@ -21,7 +21,16 @@ def test_migration_creates_chat_tables_on_empty_database(chat_database) -> None:
     } <= tables
     with chat_database.connect() as connection:
         version = connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-    assert version == "0002"
+        column = connection.execute(
+            text(
+                "SELECT IS_NULLABLE, DATETIME_PRECISION FROM information_schema.COLUMNS "
+                "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'chat_runs' "
+                "AND COLUMN_NAME = 'submitted_at'"
+            )
+        ).one()
+    assert version == "0003"
+    # The write-ahead marker: absent for every run that was never handed over.
+    assert tuple(column) == ("YES", 6)
 
 
 def test_session_create_list_and_messages(chat_env) -> None:

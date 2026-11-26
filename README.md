@@ -101,7 +101,7 @@ cd frontend && npm ci && npm run build && npm test
 
 对话测试需要真实的 MySQL（行锁、JSON、MEDIUMTEXT 和迁移都无法用 SQLite 代替）。它们在同一台服务器上使用独立的 `superagent_chat_test` 库：每次运行先清空所有表并从零迁移，结束后再次清空，库本身保留。代码拒绝在任何不以 `_test` 结尾的库上运行，不会读写 `superagent`。服务器不可达时这些测试显示为跳过而不是通过；如需用其他库，设置 `CHAT_TEST_DATABASE_URL`。
 
-对话测试覆盖：迁移与关系、404/422/409、`accepted` 先入队再启动、多段输出与最终结果不重复、Local 续聊与各类拒绝、同一会话并发只创建一组消息、断线后后台继续保存且只有一个 Runtime 读取者、输出与队列上限、UTF-8 截断边界、慢读客户端、启动/执行失败、超时、句柄返回前的取消、清理未确认、最终保存失败与最多 3 次重试、重启后的恢复与解除阻止，以及用量的累计、增量与未知值。
+对话测试覆盖：迁移与关系、404/422/409、`accepted` 先入队再启动、多段输出与最终结果不重复、Local 续聊与各类拒绝、同一会话并发只创建一组消息、断线后后台继续保存且只有一个 Runtime 读取者、输出与队列上限、UTF-8 截断边界、慢读客户端、启动/执行失败、超时、句柄返回前的取消、清理未确认、最终保存失败与最多 3 次重试、重启后的恢复与解除阻止，以及用量的累计、增量与未知值。还覆盖：先写入后提交（写不进去就不启动 CLI）、运行 ID 在运行期间即可查到、重启后交给过 Runtime 的运行保持阻止、`running` 状态未能保存时重启仍保持阻止，以及没有资源引用时拒绝解除且退出码非零。
 
 ## Docker Compose 部署
 
@@ -226,7 +226,7 @@ cd backend && RUN_DOCKER_INTEGRATION=1 uv run pytest tests/test_runtime_docker.p
 
 ### 启动与迁移
 
-- 本机：按“本地开发”执行即可。`alembic upgrade head` 现在依次执行 `0001`（系统元数据）和 `0002`（`chat_sessions`、`chat_runs`、`chat_messages`、`chat_usage`）。迁移与应用启动分离，启动后端不会自动建表。
+- 本机：按“本地开发”执行即可。`alembic upgrade head` 现在依次执行 `0001`（系统元数据）、`0002`（`chat_sessions`、`chat_runs`、`chat_messages`、`chat_usage`）和 `0003`（`chat_runs.submitted_at`，可空，已有行为 `NULL`）。迁移与应用启动分离，启动后端不会自动建表。
 - Compose：按“Docker Compose 部署”执行。Compose 只把数据库、日志以及下面列出的 Runtime 和 Chat 变量传给后端容器，不会把整个 `.env` 交给容器（其中有宿主机端口和 root 密码）。会话工作区放在命名卷 `runtime_workspaces`，后端容器重建后已有对话仍可续聊；`docker compose down -v` 会连同它一起删除。
 
 ### 接口
@@ -282,16 +282,19 @@ cd backend && RUN_DOCKER_INTEGRATION=1 uv run pytest tests/test_runtime_docker.p
 
 | 情况 | 处理 |
 | --- | --- |
+| 提交前写入失败 | 不把这一轮交给 Runtime。重试写入（最多 `CHAT_SAVE_MAX_ATTEMPTS` 次）后仍失败，则记为失败并保留用户消息 |
 | 启动或执行失败 | 更新原 Run 和回复，保留用户消息与已收到的文本，发送 `error` 和 `finished` |
 | 最终保存失败 | 发送 `error.code=save_failed` 和 `finished.saved=false`；在内存中记下失败标记并阻止该会话继续发送，只重试写数据库，不重跑 CLI |
 | Runtime 返回 `cleanup_unconfirmed` | 会话置为 `blocked`，不能继续发送 |
-| 服务重启 | 遗留的 `pending` / `running` 记为 `failed / service_interrupted`，保留已存内容，不重跑，也不恢复未保存的回复 |
+| 服务重启 | 遗留的 `pending` / `running` 记为 `failed / service_interrupted`，保留已存内容，不重跑，也不恢复未保存的回复。交给过 Runtime 的，会话置为 `blocked`；从未交给它的，会话回到 `idle` |
+
+每一轮都**先写入、后提交**：Runtime 收到这一轮之前，`chat_runs.submitted_at` 必须已经写入数据库。这样即使 CLI 已启动而 `running` 状态没能保存（写入失败，或写入前服务就退出了），重启后也能从数据库看出“这一轮可能有 CLI 在运行”，从而保持阻止，而不是把它当成从未启动。Runtime 的运行 ID 在句柄返回时立即写入 Chat Run；`started` 到达后才改为 `running`。最终保存时，缺少运行 ID 或资源标识的失败结果不会抹掉此前已记录的值。
 
 内存中的保存失败标记在重启后丢失，只适用于本课的单实例部署。
 
 ### 续聊规则
 
-每个会话使用服务端生成的工作区。首次发送会启动新的 CLI 会话；之后每一轮把实际的会话引用交给 Runtime 恢复，Runtime 返回句柄后才把它的 ID 写入 Chat Run。
+每个会话使用服务端生成的工作区。首次发送会启动新的 CLI 会话；之后每一轮把实际的会话引用交给 Runtime 恢复。Runtime 返回句柄后立即把它的运行 ID 写入 Chat Run；CLI 返回会话引用后再保存。
 
 | 情况 | 结果 |
 | --- | --- |
@@ -315,7 +318,9 @@ uv run python -m app.chat.maintenance unblock <session_id>
 docker compose exec backend python -m app.chat.maintenance list
 ```
 
-`check` 显示该会话最后一次运行对应的资源是否已不存在；`unblock` 只在资源确认已结束后才解除。解除后历史保留；如果 CLI 上下文已经丢失，请新建对话。
+`check` 显示该会话最后一次运行对应的资源是否已不存在；`unblock` 只在资源确认已结束后才解除，被拒绝时退出码为 `1`。解除后历史保留；如果 CLI 上下文已经丢失，请新建对话。
+
+没有记录资源引用时，工具无法证明旧 CLI 已退出，因此报告 `unknown` 并拒绝解除，这个对话会一直保持阻止（历史仍可查看），需要新建对话。不要用改数据库的方式绕过。
 
 ### 本机 Mock、Compose Mock 与真实 CLI
 
@@ -330,9 +335,12 @@ docker compose exec backend python -m app.chat.maintenance list
 
 ### 验证记录（2026-11-26）
 
-自动化测试：后端 `69 passed, 4 skipped`（跳过的是需要 Docker Engine 与 Mock 镜像的容器契约测试）；前端 `npm run build` 通过，`npm test` 23 项通过。
+自动化测试：后端 `73 passed, 4 skipped`（跳过的是需要 Docker Engine 与 Mock 镜像的容器契约测试）；前端 `npm run build` 通过，`npm test` 23 项通过。新增的回归测试做过变异检查：把对应修复逐个还原后，测试都会失败。
 
 真实服务与真实 MySQL（独立库，未使用 `superagent`）：
+
+- 迁移 `0003`：空库升到 `0003`（`submitted_at` 存在）、降到 `0002`（列被移除）、再升到 `0003`。
+- 运行期间的数据库：CLI 仍在运行、尚未保存时，`chat_runs` 已有 `submitted_at`、`runtime_run_id` 和 `resource_ref`。
 
 - 本机 `uvicorn` + `curl`：新建、发送（事件逐条到达）、同一对话第二轮（两轮使用同一个 CLI 会话引用，4 条消息、2 条用量记录）、`404`、`422`、无运行时停止、运行中再次发送返回 `409`、不同会话并行、停止后状态为 `cancelled` 并保留已收文本、客户端断开后后台继续运行并保存结果。
 - 浏览器（无头 Chromium）经 Vite：首次打开、发送、停止、生成中刷新后显示“后台生成”横幅并从横幅停止、切换会话查看失败记录、注入的 HTML 与脚本按纯文本渲染。
@@ -343,16 +351,19 @@ docker compose exec backend python -m app.chat.maintenance list
 - 真实 Claude Code：本机存在 `claude` 程序，但没有账号授权与费用确认，本轮没有发起真实调用。
 - Docker 插件环境下的对话：需要先构建 Mock 镜像，未验证。
 - 保存失败、`blocked` 与服务重启恢复：只在自动化测试中用受控故障验证过，没有在真实服务上复现；`unblock` 只验证了 `list` 在无阻止会话时的输出。
+- 真实服务崩溃后的恢复：杀掉后端、重启、确认会话被阻止、旧 CLI 仍在运行时拒绝解除、CLI 退出后解除，这一整条链路只有自动化测试覆盖，尚未在真实服务上验证。
 - 慢客户端导致展示队列断开：只在自动化测试中验证。
 - Compose 下的浏览器操作：只验证了静态资源加载和接口经 Nginx 的转发，没有在浏览器里走完整流程。
 
-开发库 `superagent` 当前已处于 `0002`，聊天表为空，再执行 `alembic upgrade head` 不会产生新的迁移。
+开发库 `superagent` 当前处于 `0002`，聊天表为空。本机联调前需先执行 `alembic upgrade head` 应用 `0003`（新增一个可空列）。
 
 ### 已知限制
 
 - 不支持多实例、持久任务恢复、跨环境续聊、实时流重订阅和事件重放。
 - 没有请求幂等键：连接在收到 `accepted` 之前断开时，页面先查询历史再由用户决定是否重发，重复发送不会自动去重。
 - 回复按纯文本渲染，不解析 Markdown。
+- 没有记录资源引用的被阻止会话无法用运维工具解除，只能新建对话。
+- 进程核对按记录的 PID 判断。PID 被其他进程复用时会显示为“仍在运行”并拒绝解除（偏安全），需要人工确认。
 
 ## 约定与限制
 

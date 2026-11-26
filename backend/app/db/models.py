@@ -91,6 +91,9 @@ class ChatRun(Base):
     # Process or container reference. Internal only; never sent to the browser.
     resource_ref: Mapped[str | None] = mapped_column(String(191), nullable=True)
     created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+    # Written before the run is handed to the Runtime, and only then. NULL
+    # means no CLI can have been started for this run.
+    submitted_at: Mapped[datetime | None] = mapped_column(_TIMESTAMP, nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(_TIMESTAMP, nullable=True)
     ended_at: Mapped[datetime | None] = mapped_column(_TIMESTAMP, nullable=True)
 
