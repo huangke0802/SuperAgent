@@ -53,11 +53,6 @@ class Settings(BaseSettings):
     runtime_claude_permission_mode: Literal["default", "plan", "acceptEdits"] = "default"
     runtime_claude_allowed_tools: str = ""
     runtime_claude_include_partial_messages: bool = True
-    runtime_claude_base_url: str = ""
-    runtime_claude_auth_env_key: str = "ANTHROPIC_AUTH_TOKEN"
-    runtime_claude_default_model: str = ""
-    runtime_model_aliases: str = ""
-    runtime_gateway_token: str = ""
     runtime_mock_scenario: str = "success"
     runtime_reaper_interval_seconds: float = Field(default=30.0, gt=0, le=3600)
 

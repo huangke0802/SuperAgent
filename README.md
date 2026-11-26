@@ -35,8 +35,6 @@
 │   ├── vite.config.ts
 │   ├── nginx.conf
 │   └── Dockerfile
-├── gateway/
-│   └── litellm/config.yaml     # Anthropic 兼容入口，厂商 Key 只留在网关侧
 ├── docker-compose.yml
 ├── .env.example
 └── README.md
@@ -191,46 +189,15 @@ Docker 插件不支持跨容器会话恢复；带 `session_ref` 的请求会在�
 
 实施时核对了本机 `claude 2.1.69 (Claude Code)` 的 `--version` 与 `--help`，其中非交互/结构化输出选项包括 `-p`、`--output-format=stream-json`、`--verbose`、`--include-partial-messages`、`--input-format`、`--resume`、`--model`、`--allowedTools` 与 `--permission-mode`。字段映射参考 Anthropic 官方文档页面 `https://docs.anthropic.com/en/docs/claude-code/headless`。2026-11-25 再次尝试用 `web_fetch` 与 `curl` 获取该页的逐字官方样例，均因连接 `docs.anthropic.com:443` 超时失败，因此没有取得可保存的官方事件文件。测试夹具位于 `backend/tests/fixtures/claude_stream.jsonl`，来源和版本说明见同目录 `SOURCES.txt`；它是根据文档字段合成的脱敏协议夹具，不是真实模型输出或逐字官方样例。Claude 协议与目标版本的真实兼容性未验证。
 
-#### 通过国内模型网关调用
-
-Claude Code 只说 Anthropic Messages API。要调用 DeepSeek、GLM、通义等非 Anthropic 协议模型，本仓库采用“网关前置”方式：LiteLLM 暴露 Anthropic 兼容入口并负责协议转换，真实厂商 Key 只存在网关侧，Agent 容器只拿到一个短期网关令牌。官方接入说明见 `https://docs.litellm.ai/docs/proxy/client_setup/claude_code`。
-
-在 `.env` 中只填写占位变量名，真实值由部署环境注入：
+启用前需要显式配置、账号授权与费用范围，例如：
 
 ```bash
-LITELLM_MASTER_KEY=<网关管理密钥>
-DEEPSEEK_API_KEY=<仅网关可见>
-ZHIPU_API_KEY=<仅网关可见>
-DASHSCOPE_API_KEY=<仅网关可见>
-RUNTIME_GATEWAY_TOKEN=<LiteLLM 虚拟密钥，不是厂商 Key>
-RUNTIME_CLAUDE_BASE_URL=http://model-gateway:4000
-RUNTIME_CLAUDE_AUTH_ENV_KEY=RUNTIME_GATEWAY_TOKEN
-RUNTIME_CLAUDE_DEFAULT_MODEL=deepseek
-RUNTIME_MODEL_ALIASES=deepseek=deepseek-chat,glm=glm-4.6,qwen=qwen-plus
-RUNTIME_ALLOWED_MODEL_IDS=deepseek,glm,qwen
-RUNTIME_DOCKER_NETWORK=superagent-runtime-egress
+RUNTIME_ADAPTER=claude RUNTIME_ALLOW_ENV_KEYS=ANTHROPIC_API_KEY \
+RUNTIME_ALLOWED_MODEL_IDS=claude-sonnet-4-6 \
+uv run python -m app.runtime.demo
 ```
 
-启动网关（镜像固定为 `ghcr.io/berriai/litellm:v1.108.0`，配置只读挂载）：
-
-```bash
-docker compose --profile gateway up -d model-gateway
-```
-
-用管理密钥创建一个只允许上述模型的虚拟密钥，把返回值填入 `RUNTIME_GATEWAY_TOKEN`：
-
-```bash
-curl -sS -X POST http://127.0.0.1:4000/key/generate \
-  -H "Authorization: Bearer $LITELLM_MASTER_KEY" \
-  -H 'Content-Type: application/json' \
-  -d '{"models":["deepseek-chat","glm-4.6","qwen-plus"]}'
-```
-
-本机 CLI 调试时把 `RUNTIME_CLAUDE_BASE_URL` 改为 `http://127.0.0.1:4000`；Docker 插件启动的 CLI 容器通过 `superagent-runtime-egress` 网络访问 `model-gateway:4000`。切换模型只改服务端白名单内的逻辑名称或 `request.model_id`，适配器按 `RUNTIME_MODEL_ALIASES` 解析成网关模型名，并通过 `--model` 和 `ANTHROPIC_MODEL` 同时传给 CLI。发现网关配置后，适配器会移除 `ANTHROPIC_API_KEY`，避免同时携带两套鉴权。
-
-Docker 插件对已存在于后端进程环境的密钥使用 `--env=RUNTIME_GATEWAY_TOKEN`（只传变量名），不再把值写进 `docker run` 参数；非进程环境生成的值写入权限为 `600` 的临时 env 文件。`docker inspect` 仍可能显示容器环境变量，因此 Docker Engine 访问必须受限。
-
-未安装程序、未登录、网关令牌缺失、协议不兼容或权限失败时，启动前报错且不回退到 Mock；配置不会启用 `--dangerously-skip-permissions`。本轮没有真实厂商 Key、网关账号或费用授权，未执行真实模型调用；“真实 Claude Agent 已验证”仍不成立，只有 Mock 与协议夹具通过。
+未安装程序、未登录、协议不兼容或权限失败时，启动前报错且不回退到 Mock；配置不会启用 `--dangerously-skip-permissions`。本轮未执行真实模型调用，因此“真实 Claude Agent 已验证”不成立；只有 Mock 与协议夹具通过。
 
 ### Runtime 测试
 
@@ -241,7 +208,7 @@ cd backend && uv run pytest -q
 cd backend && RUN_DOCKER_INTEGRATION=1 uv run pytest tests/test_runtime_docker.py -q
 ```
 
-自动化测试覆盖分片解析、慢消费者与有界缓冲（先到输出保留、后到输出丢弃）、stdout/stderr 顺序、启动失败、非零退出、退出码与缺失原因、重复等待与单消费者、Local 会话存在与缺失、取消/超时/竞争/清理未确认/重试清理、配置与路径校验、Docker 清理确认三态、网关令牌按变量名传入而非参数值，以及 Claude 协议映射、模型别名、错误结果、未知事件、缺失字段、单条记录上限和用量去重。
+自动化测试覆盖分片解析、慢消费者与有界缓冲（先到输出保留、后到输出丢弃）、stdout/stderr 顺序、启动失败、非零退出、退出码与缺失原因、重复等待与单消费者、Local 会话存在与缺失、取消/超时/竞争/清理未确认/重试清理、配置与路径校验、Docker 清理确认三态，以及 Claude 协议映射、错误结果、未知事件、缺失字段、单条记录上限和用量去重。
 
 ## 约定与限制
 
@@ -249,7 +216,7 @@ cd backend && RUN_DOCKER_INTEGRATION=1 uv run pytest tests/test_runtime_docker.p
 - 日志只输出到标准输出，包含 `timestamp`、`level`、`service`、`method`、`path`、`status_code`、`duration_ms` 和 `request_id`；Runtime 日志增加 `run_id`、`cli_id`、`error_category` 与 `resource_id`。不记录数据库密码、令牌、请求正文、原始 CLI 事件或异常堆栈。
 - 迁移与应用启动分离，不在应用启动时自动建表；就绪接口也不代表迁移已完成。
 - 工作台的输入、Agent 选择、资料上传、任务提交，任务与工作成果列表，管理页面中的用户、Agent、模型、用量均为占位入口，标注“后续实现/尚未实现”。
-- Runtime 仅在本机进程内管理运行句柄，重启后不恢复旧 CLI 进程；local 继承宿主机权限、不提供隔离，docker 容器也不是强隔离边界。模型网关只提供协议转换与凭据隔离，不代表模型输出安全或没有提示注入风险。
+- Runtime 仅在本机进程内管理运行句柄，重启后不恢复旧 CLI 进程；local 继承宿主机权限、不提供隔离，docker 容器也不是强隔离边界。
 - 用户目标默认通过标准输入传给 CLI，避免出现在进程列表和日志；若后续适配器必须使用命令行参数，应单独记录进程列表与日志泄露风险。
 - 当前不引入 ClickHouse、Redis、消息队列、向量数据库或 Agent 编排框架，也不实现 HTTP 运行接口、SSE、聊天存储、任务表、排队、后台调度和模型 API 调用；这些留给后续课程。
 - 架构图里出现的 Codex 只是扩展位，没有注册占位插件；本版只有 `mock` 与 `claude` 两个显式登记的适配器。

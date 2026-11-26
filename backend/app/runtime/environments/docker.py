@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import shutil
 import tempfile
 from collections.abc import AsyncIterator
@@ -131,17 +130,8 @@ class DockerPlugin(EnvironmentPlugin):
             f"--volume={workspace}:/workspace:rw",
             "--workdir=/workspace",
         ]
-        env_file_entries: list[str] = []
         for key, value in spec.env.items():
-            if key in os.environ and os.environ[key] == value:
-                command.append(f"--env={key}")
-            else:
-                env_file_entries.append(f"{key}={value}")
-        if env_file_entries:
-            env_file = tempdir / "env"
-            env_file.write_text("\n".join(env_file_entries) + "\n", encoding="utf-8")
-            env_file.chmod(0o600)
-            command.append(f"--env-file={env_file}")
+            command.append(f"--env={key}={value}")
         command.extend([self.config.docker_image, spec.program, *spec.args])
 
         try:

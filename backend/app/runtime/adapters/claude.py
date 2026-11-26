@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import codecs
 import json
-import os
 from typing import Any
 
 from ..contracts import (
@@ -12,7 +11,7 @@ from ..contracts import (
     RunRequest,
     Usage,
 )
-from ..errors import PluginUnavailable, ProtocolFailure
+from ..errors import ProtocolFailure
 from .base import AgentAdapter, JsonLineDecoder, build_stdin, truncate_display, whitelist_env
 
 
@@ -65,12 +64,11 @@ class ClaudeAdapter(AgentAdapter):
             args.append("--include-partial-messages")
         if self.config.claude_allowed_tools:
             args.extend(["--allowedTools", ",".join(self.config.claude_allowed_tools)])
-        model = self.resolve_model(request.model_id)
-        if model:
-            args.extend(["--model", model])
+        if request.model_id:
+            args.extend(["--model", request.model_id])
         if request.session_ref:
             args.extend(["--resume", request.session_ref])
-        env = self._launch_env(model)
+        env = whitelist_env(self.config)
         return LaunchSpec(
             cli_id="claude",
             program=self.config.claude_program,
@@ -85,35 +83,8 @@ class ClaudeAdapter(AgentAdapter):
                 "allowed_tools": list(self.config.claude_allowed_tools),
                 "bypasses_permissions": False,
                 "network": "managed_by_environment",
-                "gateway": bool(self.config.claude_base_url),
-                "auth_env_key": (
-                    self.config.claude_auth_env_key if self.config.claude_base_url else None
-                ),
-                "requested_model": request.model_id,
-                "resolved_model": model,
             },
         )
-
-    def resolve_model(self, requested: str | None) -> str | None:
-        logical = requested or self.config.claude_default_model
-        if not logical:
-            return None
-        return self.config.model_aliases.get(logical, logical)
-
-    def _launch_env(self, model: str | None) -> dict[str, str]:
-        env = whitelist_env(self.config)
-        if self.config.claude_base_url:
-            token = os.environ.get(self.config.claude_auth_env_key)
-            if not token:
-                raise PluginUnavailable(
-                    f"gateway token is missing in {self.config.claude_auth_env_key}"
-                )
-            env["ANTHROPIC_BASE_URL"] = self.config.claude_base_url
-            env["ANTHROPIC_AUTH_TOKEN"] = token
-            env.pop("ANTHROPIC_API_KEY", None)
-        if model:
-            env["ANTHROPIC_MODEL"] = model
-        return env
 
     def feed(self, stream: str, chunk: bytes) -> list[ParsedEvent]:
         if stream == "stderr":

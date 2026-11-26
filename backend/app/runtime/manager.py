@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import shutil
 import subprocess
 import time
@@ -320,20 +319,6 @@ class RuntimeManager:
             "real_run_verified": False,
             "note": "version check only; real model invocation requires user authorization and cost scope",
         }
-        report["model_gateway"] = {
-            "configured": bool(self.config.claude_base_url),
-            "auth_env_key": (
-                self.config.claude_auth_env_key if self.config.claude_base_url else None
-            ),
-            "token_present": (
-                bool(os.environ.get(self.config.claude_auth_env_key))
-                if self.config.claude_base_url
-                else False
-            ),
-            "default_model": self.config.claude_default_model or None,
-            "model_aliases": sorted(self.config.model_aliases),
-            "note": "gateway holds provider API keys; CLI receives only the gateway token",
-        }
         return report
 
     async def _validate(
@@ -372,11 +357,6 @@ class RuntimeManager:
             raise PluginUnavailable(f"{request.environment}: {check.detail}")
         if request.adapter == "claude" and shutil.which(self.config.claude_program) is None:
             raise PluginUnavailable("configured Claude CLI program is not installed")
-        if request.adapter == "claude" and self.config.claude_base_url:
-            if not os.environ.get(self.config.claude_auth_env_key):
-                raise PluginUnavailable(
-                    f"gateway token is missing in {self.config.claude_auth_env_key}"
-                )
 
     async def _claim_consumer(self, handle: RunHandle) -> None:
         self._assert_owned(handle)

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -11,18 +10,6 @@ from .errors import ConfigInvalid
 
 def _csv(value: str) -> tuple[str, ...]:
     return tuple(item.strip() for item in value.split(",") if item.strip())
-
-
-def _aliases(value: str) -> dict[str, str]:
-    result: dict[str, str] = {}
-    for item in _csv(value):
-        if "=" not in item:
-            raise ConfigInvalid(f"invalid model alias: {item}")
-        logical, actual = (part.strip() for part in item.split("=", 1))
-        if not logical or not actual:
-            raise ConfigInvalid(f"invalid model alias: {item}")
-        result[logical] = actual
-    return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,10 +36,6 @@ class RuntimeConfig:
     claude_permission_mode: str
     claude_allowed_tools: tuple[str, ...]
     claude_include_partial_messages: bool
-    claude_base_url: str
-    claude_auth_env_key: str
-    claude_default_model: str
-    model_aliases: dict[str, str]
     mock_scenario: str
 
     def validate(self) -> None:
@@ -66,19 +49,12 @@ class RuntimeConfig:
             raise ConfigInvalid("host network is not allowed for runtime containers")
         if any(key.startswith(" ") or not key for key in self.allow_env_keys):
             raise ConfigInvalid("invalid environment variable whitelist")
-        if not self.claude_auth_env_key.isidentifier() or not self.claude_auth_env_key.isupper():
-            raise ConfigInvalid("gateway token environment key must be an uppercase identifier")
-        if self.claude_base_url and not self.claude_base_url.startswith(("http://", "https://")):
-            raise ConfigInvalid("gateway base URL must start with http:// or https://")
 
 
 def runtime_config_from_settings(settings: Settings) -> RuntimeConfig:
     root = Path(settings.runtime_workspace_root).expanduser()
     if not root.is_absolute():
         root = PROJECT_ROOT / root
-    token_key = settings.runtime_claude_auth_env_key.strip()
-    if settings.runtime_gateway_token and token_key and not os.environ.get(token_key):
-        os.environ[token_key] = settings.runtime_gateway_token
     config = RuntimeConfig(
         adapter_name=settings.runtime_adapter,
         environment_name=settings.runtime_environment,
@@ -104,10 +80,6 @@ def runtime_config_from_settings(settings: Settings) -> RuntimeConfig:
         claude_include_partial_messages=bool(
             settings.runtime_claude_include_partial_messages
         ),
-        claude_base_url=settings.runtime_claude_base_url.strip(),
-        claude_auth_env_key=settings.runtime_claude_auth_env_key.strip(),
-        claude_default_model=settings.runtime_claude_default_model.strip(),
-        model_aliases=_aliases(settings.runtime_model_aliases),
         mock_scenario=settings.runtime_mock_scenario,
     )
     config.validate()
