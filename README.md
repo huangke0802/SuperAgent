@@ -1,6 +1,6 @@
 # super-agent-python 应用平台
 
-“搭起控制面”的 Python 项目初始化与插件化 CLI Runtime。第 05 节实现浏览器 → Python → MySQL 的最小真实链路：FastAPI 存活/就绪接口、SQLAlchemy 与 Alembic 迁移、工作台页面外壳和单机 Docker Compose 部署。第 06 节在进程内加入运行管理器、Mock/Claude CLI 适配与 Local/Docker 执行插件。第 07 节在工作台接入对话：会话与消息存入 MySQL，每次发送创建一个 Chat Run 并交给 Runtime 执行，回复经 SSE 逐段显示，可停止，刷新后从数据库读取历史。仓库不实现账号、任务表、自建 Agent Loop 或模型 API 适配器；Mock 输出只是测试数据，不展示伪造的真实成果或用量。
+“搭起控制面”的 Python 项目初始化与插件化 CLI Runtime。第 05 节实现浏览器 → Python → MySQL 的最小真实链路：FastAPI 存活/就绪接口、SQLAlchemy 与 Alembic 迁移、工作台页面外壳和单机 Docker Compose 部署。第 06 节在进程内加入运行管理器、Mock/Claude CLI 适配与 Local/Docker 执行插件。第 07 节在工作台接入对话：会话与消息存入 MySQL，每次发送创建一个 Chat Run 并交给 Runtime 执行，回复经 SSE 逐段显示，可停止，刷新后从数据库读取历史。第 08 节加入任务队列、Worker 与 Watchdog：任务排队、领取、执行、停止、审阅与交付文件都落在 MySQL；页面用轮询读取最新状态，不新增任务 SSE。仓库不实现账号、自建 Agent Loop 或模型 API 适配器；Mock 输出只是测试数据，不展示伪造的真实成果或用量。
 
 ## 技术栈与目录
 
@@ -17,9 +17,13 @@
 ```text
 .
 ├── backend/
-│   ├── app/                    # main.py、api/、core/、db/、runtime/、chat/
+│   ├── app/                    # main.py、api/、core/、db/、runtime/、chat/、tasks/
 │   │   ├── runtime/            # 契约、管理器、适配器、环境插件、Mock CLI、演示
-│   │   └── chat/               # 对话服务、SSE 队列、存储、用量、运维工具
+│   │   ├── chat/               # 对话服务、SSE 队列、存储、用量、运维工具
+│   │   └── tasks/              # 队列存储、Worker、Watchdog、模板、文件、审阅
+│   ├── task-templates/         # 只读样例模板（代码资料 / 内容资料）
+│   │   ├── membership-code/
+│   │   └── membership-content/
 │   ├── migrations/             # Alembic 迁移
 │   ├── tests/                  # 接口、协议、Runtime 与对话测试
 │   ├── alembic.ini
@@ -29,7 +33,8 @@
 │   └── runtime.Dockerfile      # 轻量 Mock Runtime 镜像
 ├── frontend/
 │   ├── src/                    # 页面、组件、API 请求（含 SSE 解析）与样式
-│   ├── tests/                  # SSE 解析与请求层的 Node 内置测试
+│   │   └── components/         # ChatWorkspace、TasksView、DeliverablesView、ServiceStatus
+│   ├── tests/                  # SSE 解析、任务请求层与错误处理的 Node 内置测试
 │   ├── public/                 # 课程 Demo 的标识资源
 │   ├── index.html
 │   ├── package.json
@@ -78,6 +83,8 @@ cd frontend && npm ci && npm run dev
 ```
 
 浏览器打开 `http://127.0.0.1:5173`。Vite 将 `/api` 原路径代理到本机 `8000` 端口；如需修改后端地址，设置 `VITE_API_PROXY_TARGET`，默认值是 `http://127.0.0.1:8000`。
+
+监听地址由 `frontend/vite.config.ts` 的 `server.host` 决定，`npm run dev` 不再传入 `--host`。当前是 `0.0.0.0`，所以从其他机器访问时用这台机器的地址（例如 `http://<本机 IP>:5173`），`localhost` 指的是浏览器所在的机器。开发服务器没有登录保护，不要暴露到不可信网络；只想本机访问时把 `server.host` 改回 `127.0.0.1`。
 
 验证接口：
 
@@ -226,7 +233,7 @@ cd backend && RUN_DOCKER_INTEGRATION=1 uv run pytest tests/test_runtime_docker.p
 
 ### 启动与迁移
 
-- 本机：按“本地开发”执行即可。`alembic upgrade head` 现在依次执行 `0001`（系统元数据）、`0002`（`chat_sessions`、`chat_runs`、`chat_messages`、`chat_usage`）和 `0003`（`chat_runs.submitted_at`，可空，已有行为 `NULL`）。迁移与应用启动分离，启动后端不会自动建表。
+- 本机：按“本地开发”执行即可。`alembic upgrade head` 依次执行 `0001`（系统元数据）、`0002`（`chat_sessions`、`chat_runs`、`chat_messages`、`chat_usage`）、`0003`（`chat_runs.submitted_at`，可空，已有行为 `NULL`）和 `0004`（`tasks`、`task_runs`、`task_events`、`task_usage`、`task_artifacts`）。迁移与应用启动分离，启动后端不会自动建表。
 - Compose：按“Docker Compose 部署”执行。Compose 只把数据库、日志以及下面列出的 Runtime 和 Chat 变量传给后端容器，不会把整个 `.env` 交给容器（其中有宿主机端口和 root 密码）。会话工作区放在命名卷 `runtime_workspaces`，后端容器重建后已有对话仍可续聊；`docker compose down -v` 会连同它一起删除。
 
 ### 接口
@@ -355,7 +362,7 @@ docker compose exec backend python -m app.chat.maintenance list
 - 慢客户端导致展示队列断开：只在自动化测试中验证。
 - Compose 下的浏览器操作：只验证了静态资源加载和接口经 Nginx 的转发，没有在浏览器里走完整流程。
 
-开发库 `superagent` 当前处于 `0002`，聊天表为空。本机联调前需先执行 `alembic upgrade head` 应用 `0003`（新增一个可空列）。
+开发库 `superagent` 当时处于 `0002`，聊天表为空。本机联调前需先执行 `alembic upgrade head` 应用 `0003`（新增一个可空列）和 `0004`（任务相关五张表）。
 
 ### 已知限制
 
@@ -365,13 +372,115 @@ docker compose exec backend python -m app.chat.maintenance list
 - 没有记录资源引用的被阻止会话无法用运维工具解除，只能新建对话。
 - 进程核对按记录的 PID 判断。PID 被其他进程复用时会显示为“仍在运行”并拒绝解除（偏安全），需要人工确认。
 
+## 任务调度与 Watchdog（第 08 节）
+
+任务页和工作成果页已接入真实数据：创建任务后由 Worker 领取并交给第 06 节的 Runtime 执行，结果、运行事件、用量、交付文件和审阅结论都存入 MySQL。页面只发起请求并展示服务端事实，用 **3 秒轮询**读取最新状态；任务不新增 SSE 通道。对话仍用第 07 节的 SSE。
+
+本课按**单实例、单进程**运行：`TASK_MAX_CONCURRENCY` 个 Worker，每个 Worker 一次只执行一个任务，不启动多个副本或多个 Worker 进程。默认配置下 CLI 是 Mock、环境是 Local，所有输出与交付文件均为**测试数据**。
+
+### 数据模型与迁移
+
+`0004` 建立五张表：`tasks`（排队、停止请求、审阅结论）、`task_runs`（每项任务唯一一条运行记录）、`task_events`（`task_run_id + sequence` 唯一；Worker 输出与 Watchdog 提醒共用序号）、`task_usage`（未知用量为 `null`，累计与增量分开展示）、`task_artifacts`（实际登记的文件）。时间与第 07 节一致：MySQL `DATETIME(6)`，应用层存 UTC 无时区时间。
+
+任务状态是 `queued | running | succeeded | failed | cancelled | interrupted`。**`running` 只表示已领取**：CLI 是否真正启动，要看运行记录的 `started` 字段或 `started` 事件。`stopping` 是 Run 状态；员工停止时 Task 仍为 `running`，只是 `stop_requested=true`，直到退出被确认才进入终态。每项任务最多执行一次，没有重试按钮，也不会自动重跑。
+
+### 接口
+
+普通响应沿用 `code`、`message`、`data`、`request_id` 的统一结构。
+
+| 方法与路径 | 成功时的 `data` |
+| --- | --- |
+| `POST /api/v1/tasks` | `task_id`、`status`、`created_at`、`acceptance_missing` |
+| `GET /api/v1/tasks` | `tasks`：`task_id`、`title`、`status`、`stop_requested`、`created_at`、`updated_at` |
+| `GET /api/v1/tasks/{task_id}` | 任务字段、`run`（未领取时为 `null`） |
+| `GET /api/v1/tasks/{task_id}/events?cursor=&limit=` | `events`、`next_cursor`、`last_cursor` |
+| `POST /api/v1/tasks/{task_id}/cancel` | `task_id`、`accepted`、`status`、`stop_requested` |
+| `GET /api/v1/input-templates` | `templates`：`id`、`name`、`description` |
+| `GET /api/v1/tasks/{task_id}/artifacts` | `artifacts`：`artifact_id`、`run_id`、`name`、`type`、`size`、`created_at`、`download_url` |
+| `GET /api/v1/tasks/{task_id}/artifacts/{artifact_id}/content` | 文件下载（始终 `attachment`，`nosniff`，`sandbox`） |
+| `GET /api/v1/tasks/{task_id}/artifacts/{artifact_id}/preview` | `text`、`truncated`、`reason`；HTML 只作为文本返回 |
+| `POST /api/v1/tasks/{task_id}/review` | `review_status`、`reviewer`、`reviewed_at`、`review_comment` |
+
+创建请求只接收 `title`（可空，由后端生成）、`goal`、`acceptance_criteria`（可空）、`source_session_id`、`input_template_id`、`parent_task_id`。程序、工作目录、环境变量、凭据等字段一律忽略，不会传给 CLI。审阅只接收 `status`（`accepted` / `changes_requested`）和可选 `comment`。
+
+- 任务不存在或不属于当前身份一律 `404 TASK_NOT_FOUND`；来源会话、模板、父任务不存在分别是 `404 SESSION_NOT_FOUND`、`INPUT_TEMPLATE_NOT_FOUND`、`TASK_NOT_FOUND`。
+- 父任务尚未结束且清理未确认返回 `409 PARENT_TASK_UNFINISHED`；运行未结束或清理未确认时审阅返回 `409 REVIEW_NOT_ALLOWED`。
+- 参数格式错误、事件游标非法或属于别的任务、分页大小超出 1..100 都是 `422`。游标绑定任务，页面用 `last_cursor` 在下一轮轮询时续读。
+- `succeeded` 在页面显示“执行完成，待查看结果”。审阅状态初始为 `pending`，重复提交同一结论不产生新变更；要求修改时用 `parent_task_id` 新建返工任务。审阅永不改变运行结果。
+
+### 领取与并发
+
+Worker 对 `queued` 行做条件更新（`WHERE status='queued'`），更新 1 行才创建该任务唯一的 `task_runs` 行；更新 0 行说明取消或别的 Worker 先得手，什么也不做。取消与领取因此不能都成功：取消先到就没有 Run、不会启动 CLI；领取先到就登记停止请求，由该 Worker 停止。运行名额也由 Worker 数量限制：只有确认前一项的最终状态已保存，Worker 才释放名额并领取下一项。
+
+创建后唤醒调度器，唤醒丢失也没有关系：还有定期扫描。工作区由服务端生成，路径为 `<工作区根目录>/tasks/<task_id>`，页面不能指定。
+
+### 停止、超时与 Watchdog
+
+- 排队中取消：立即变为 `cancelled`，不创建 Run、不调用 Runtime。
+- 句柄尚未返回时取消：先登记原因并记下“待取消”；句柄一出现就立即取消；提交前再次核对停止请求，已停止的任务不会启动 CLI。
+- 执行中取消：Task 仍 `running` 且 `stop_requested=true`，Run 为 `stopping`；Runtime 确认退出后才是 `cancelled`。重复调用安全，终态后返回 `accepted=false`。
+- 停止原因**先登记者有效**：Watchdog 的超时先到就是 `failed / timed_out`，后来到达的员工取消不改结果；先由员工取消则最终是 `cancelled`。
+- 自然结束与取消竞态：Runtime 已记录正常结束时按结果保存，之后到达的取消不改结果。
+- 清理未确认（停止或退出后仍无法证明资源已结束）记 `interrupted / cleanup_unconfirmed`，保留资源标识和原因，不声称已安全取消。
+- 总时限来自 `RUNTIME_TIMEOUT_SECONDS`，Runtime 的超时和 Watchdog 用同一个数值；`failed / timed_out` 是唯一结果。
+- 受控启动期限内拿不到运行句柄记 `interrupted / handle_unavailable`；晚到的句柄会立即被停止，不会留下继续运行的 CLI。
+
+Watchdog 每 `TASK_WATCHDOG_INTERVAL_SECONDS` 秒只读数据库事实：运行开始时间、最近一次**真实 Runtime 事件**时间、停止请求时间、Runtime 句柄是否仍在本进程。它只做两件事：达到总时限时发一次有效停止请求；超过 `TASK_WATCHDOG_STALL_SECONDS` 没有新事件时写一次 `no_recent_output` 提醒。轮询、提醒都不是“进展”，不重置活动时间；新事件到来后同一段静默才允许再次提醒。提醒不停止任务，也不猜测原因。停止超过 `TASK_STOP_GRACE_SECONDS` 仍未确认、或本进程已经没有对应 Worker 时，记 `interrupted` 并说明是 `stop_unconfirmed` / `handle_lost`。时钟可注入，测试用可控时钟验证过 t=150 提醒、t=180 不重复、t=200 新事件重置、t=600 停止的时间线。
+
+### 保存失败与重启
+
+事件尾部最多每 1 秒落库一次，运行结束时强制冲刷；事件总量与结果文本各上限 1 MiB，超限只记录一次截断，仍继续读完以获取最终状态和用量。
+
+数据库写入采用**有限重试**：最终状态最多写 `TASK_SAVE_MAX_ATTEMPTS` 次，间隔依次为 `TASK_SAVE_RETRY_SECONDS` 的 1 倍、2 倍（默认 3 次、1 秒和 2 秒）。仍失败时只在内存里记下任务与运行标识、暂停领取新任务；数据库恢复后把这些任务记为 `interrupted / final_state_unconfirmed`，确认资源已结束后才恢复调度。清理未确认的资源保留异常标记、继续暂停领取，等待部署者处理，不无限缓存输出，也不重跑 CLI。
+
+服务重启时，`queued` 继续排队；已领取但仍在 `running` / `stopping` 的任务和运行记为 `interrupted / service_interrupted`，保留记录和可能已完成的外部操作提示，**不自动重跑**。正常关闭时先请求本实例的运行停止，剩余资源由 Runtime 的 `close()` 尝试清理，未确认的资源写在日志里，不承诺全部已停止。
+
+### 输入模板与交付文件
+
+模板根目录由部署者配置（`TASK_TEMPLATE_ROOT`，相对路径相对 `backend/`，镜像中为 `/app/task-templates`）。每个允许的子目录是一个模板，可选 `template.json` 提供名称和说明。仓库带两个样例：会员功能起始代码（代码与测试）和会员权益资料（带稳定来源编号的 Markdown 与来源清单），内容都是测试数据。
+
+领取后服务端复制模板到新工作区：拒绝符号链接和特殊文件，排除凭据、依赖缓存和其他运行留下的文件；模板总大小超过 `TASK_MAX_TEMPLATE_BYTES` 时任务失败，不悄悄使用半份输入。模板或 CLI/环境不可用时记失败，不更换 CLI、模型或 Mock。
+
+只有结果目录 `output/` 中的真实普通文件才会登记为交付物；符号链接、隐藏文件、超过 `TASK_MAX_FILE_BYTES` 或超出 `TASK_MAX_FILES` 的文件被跳过并写成提醒。文件复制到受控目录 `<工作区根目录>/artifacts/tasks/<task>/<run>/`，读取时重新校验归属、相对路径、大小和符号链接。HTML 作为附件下载，预览接口只返回文本，不执行不可信内容。
+
+### 配置
+
+| 变量 | 默认值 | 作用 |
+| --- | --- | --- |
+| `TASK_MAX_CONCURRENCY` | `2` | Worker 数量；每个 Worker 一次只跑一个任务 |
+| `TASK_SCHEDULE_INTERVAL_SECONDS` | `5` | 领取扫描间隔；创建任务会立即唤醒 |
+| `TASK_WATCHDOG_ENABLED` | `true` | 是否启动 Watchdog |
+| `TASK_WATCHDOG_INTERVAL_SECONDS` | `30` | Watchdog 检查间隔 |
+| `TASK_WATCHDOG_STALL_SECONDS` | `120` | 无真实事件多久提醒一次 |
+| `TASK_STOP_GRACE_SECONDS` | `10` | 停止未确认多久记 `interrupted` |
+| `TASK_STARTUP_DEADLINE_SECONDS` | `30` | 等待 Runtime 句柄的受控期限 |
+| `TASK_SAVE_MAX_ATTEMPTS` / `TASK_SAVE_RETRY_SECONDS` | `3` / `1` | 单次写库的有界重试与间隔基数 |
+| `TASK_MAX_TITLE_CHARS` | `200` | 标题字符上限 |
+| `TASK_MAX_GOAL_BYTES` / `TASK_MAX_ACCEPTANCE_BYTES` | `32768` / `32768` | 目标与验收上限 |
+| `TASK_MAX_RESULT_BYTES` / `TASK_MAX_EVENTS_BYTES` | `1048576` / `1048576` | 结果与事件保存上限 |
+| `TASK_MAX_FILE_BYTES` / `TASK_MAX_FILES` | `5242880` / `20` | 单文件大小与文件数量上限 |
+| `TASK_MAX_REVIEW_BYTES` / `TASK_MAX_PREVIEW_BYTES` | `8192` / `204800` | 审阅说明与文本预览上限 |
+| `TASK_TEMPLATE_ROOT` / `TASK_MAX_TEMPLATE_BYTES` | `task-templates` / `10485760` | 只读模板目录与总大小上限 |
+
+Compose 只显式传入上表变量，并把模板目录固定为镜像内的 `/app/task-templates`；工作区与交付物仍在命名卷 `runtime_workspaces` 中，容器重建后文件不丢。**不要运行多个后端副本**。
+
+### 前端与验证
+
+任务页提供列表、创建（可选模板）、详情（状态、队列位置、运行阶段、事件日志、结果、用量、提醒、交付文件、审阅、停止）；工作成果页列出登记过的文件。Chat 输入框旁有“转为任务”，把当前输入预填到任务创建表单，由员工确认后才提交。页面隐藏、切换视图、卸载或任务进入终态时停止轮询；请求失败时保留上次内容并给出重试入口。
+
+自动化测试：后端 `101 passed, 4 skipped`（跳过的是需要 Docker Engine 与 Mock 镜像的容器契约测试）；前端 `npm run build` 通过，`npm test` 28 项通过。任务测试覆盖迁移与模型一致、创建/列表/详情/分页/404/409/422、并发领取与取消竞态、A/B/C 顺序、停止与停止中状态、先到原因、超时、Watchdog 时间线、清理未确认、保存失败暂停与恢复、重启恢复、孤儿运行、输出上限、模板与文件、审阅与返工。
+
+真实服务验证记录：待本节末尾补记。
+
+未执行：真实 Claude Code（没有账号授权与费用确认）；Docker 插件环境下的任务；真实崩溃后 Watchdog 全链路（只在自动化测试中用可控时钟与受控故障验证）。
+
 ## 约定与限制
 
 - 业务接口统一返回 `code`、`message`、`data` 和 `request_id`；`request_id` 由服务端生成，同时写入 `X-Request-ID` 响应头和 JSON 结构化日志。客户端传入的同名请求头不会被信任。
 - 日志只输出到标准输出，包含 `timestamp`、`level`、`service`、`method`、`path`、`status_code`、`duration_ms` 和 `request_id`；Runtime 日志增加 `run_id`、`cli_id`、`error_category` 与 `resource_id`。不记录数据库密码、令牌、请求正文、原始 CLI 事件或异常堆栈。
 - 迁移与应用启动分离，不在应用启动时自动建表；就绪接口也不代表迁移已完成。
-- 工作台的输入、Agent 选择、资料上传、任务提交，任务与工作成果列表，管理页面中的用户、Agent、模型、用量均为占位入口，标注“后续实现/尚未实现”。
+- 工作台的资料上传、Agent 选择，以及管理页面中的用户、Agent、模型、用量仍为占位入口，标注“后续实现/尚未实现”。任务与工作成果已有真实数据与页面。
 - Runtime 仅在本机进程内管理运行句柄，重启后不恢复旧 CLI 进程；local 继承宿主机权限、不提供隔离，docker 容器也不是强隔离边界。
 - 用户目标默认通过标准输入传给 CLI，避免出现在进程列表和日志；若后续适配器必须使用命令行参数，应单独记录进程列表与日志泄露风险。
-- 当前不引入 ClickHouse、Redis、消息队列、向量数据库或 Agent 编排框架，也不实现 HTTP 运行接口、任务表、排队、后台调度和模型 API 调用；这些留给后续课程。
+- 当前不引入 ClickHouse、Redis、消息队列、向量数据库或 Agent 编排框架，也不实现 HTTP 运行接口和模型 API 调用；这些留给后续课程。任务队列与后台调度仅在本进程内实现（第 08 节）。
 - 架构图里出现的 Codex 只是扩展位，没有注册占位插件；本版只有 `mock` 与 `claude` 两个显式登记的适配器。

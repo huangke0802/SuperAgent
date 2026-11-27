@@ -9,6 +9,40 @@ from pathlib import Path
 
 SESSION_FILE = ".superagent-mock-session.json"
 
+# `deliver`: the two files a task expects to find in its result directory.
+DELIVER_CODE = '''"""Membership reminder tiers. Mock deliverable: test data, not real business code."""
+
+
+def reminder_tier(streak_days: int) -> str:
+    """Which reminder a member gets for a streak, in whole days."""
+    if streak_days < 0:
+        raise ValueError("streak_days must not be negative")
+    if streak_days >= 30:
+        return "monthly"
+    if streak_days >= 7:
+        return "weekly"
+    return "daily"
+'''
+DELIVER_HTML = """<!doctype html>
+<html lang="zh"><head><title>会员规则说明（Mock 测试数据）</title></head>
+<body><p>测试用 HTML：下载后由浏览器作为附件处理，页面不执行其中的脚本。</p></body></html>
+"""
+
+DELIVER_NOTES = """# 会员规则说明（Mock 测试数据）
+
+本文件由测试 CLI 生成，内容不是真实业务规则，仅用于演示文件登记与下载。
+
+## 摘要
+
+- 连续签到按阶梯计算提醒周期，见同目录的 `membership_reminder.py`。
+- 规则正文与稳定来源编号需要接入真实资料后再补充。
+
+## 待核对
+
+- [ ] 阶梯阈值与生效时间
+- [ ] 断签后的重置规则
+"""
+
 
 def emit(record: dict[str, object]) -> None:
     sys.stdout.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")))
@@ -39,9 +73,21 @@ def main() -> int:
             )
             return 2
 
-    if args.scenario in {"cancel", "timeout"}:
+    if args.scenario == "deliver":
+        # Writes real files where a task expects its deliverables. Test data only.
+        output = Path.cwd() / "output"
+        try:
+            output.mkdir(parents=True, exist_ok=True)
+            (output / "membership_reminder.py").write_text(DELIVER_CODE, encoding="utf-8")
+            (output / "会员规则说明.md").write_text(DELIVER_NOTES, encoding="utf-8")
+            (output / "report.html").write_text(DELIVER_HTML, encoding="utf-8")
+        except OSError:
+            pass
+
+    if args.scenario in {"cancel", "timeout", "stall"}:
         emit({"type": "output", "text": "测试运行已进入等待阶段"})
-        time.sleep(60)
+        # `stall` stays silent long enough for the Watchdog timeline in the lesson.
+        time.sleep(300 if args.scenario == "stall" else 60)
         return 0
 
     emit({"type": "output", "text": "正在读取会员提醒规则"})
@@ -72,7 +118,11 @@ def main() -> int:
     emit(
         {
             "type": "result",
-            "text": f"Mock 分析结果（测试数据）：{session_ref}",
+            "text": (
+                "Mock 交付说明（测试数据）：已在 output/ 生成 3 个测试文件"
+                if args.scenario == "deliver"
+                else f"Mock 分析结果（测试数据）：{session_ref}"
+            ),
             "session_ref": session_ref,
             "is_error": False,
             "usage": usage,

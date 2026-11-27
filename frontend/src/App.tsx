@@ -1,5 +1,7 @@
-import { useState } from 'react'
+import { useCallback, useState } from 'react'
 import { ChatWorkspace } from './components/ChatWorkspace'
+import { DeliverablesView } from './components/DeliverablesView'
+import { TasksView } from './components/TasksView'
 
 type ViewKey = 'workspace' | 'tasks' | 'deliverables' | 'admin'
 
@@ -26,25 +28,6 @@ const ADMIN_PLACEHOLDERS: Record<AdminKey, string> = {
   agents: 'Agent 配置尚未实现，不展示虚构的 Agent 账号。',
   models: '模型配置尚未实现，不展示示例密钥或模型状态。',
   usage: '用量统计尚未实现；未知用量不会按零展示。',
-}
-
-function EmptyView({ title, subtitle }: { title: string; subtitle: string }) {
-  return (
-    <section className="admin" aria-label={title}>
-      <div className="admin__head">
-        <h1 className="admin__title">{title}</h1>
-        <p className="admin__sub">{subtitle}</p>
-      </div>
-      <div className="admin__body">
-        <div className="admin__empty">
-          <p>暂无数据</p>
-          <p className="demo-muted">
-            {title}将在后续课程接入，本阶段不展示伪造的任务或成果。
-          </p>
-        </div>
-      </div>
-    </section>
-  )
 }
 
 function AdminView() {
@@ -96,6 +79,26 @@ function AdminView() {
 
 export default function App() {
   const [view, setView] = useState<ViewKey>('workspace')
+  const [taskGoal, setTaskGoal] = useState<string | null>(null)
+  const [taskSourceSessionId, setTaskSourceSessionId] = useState<string | null>(null)
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null)
+
+  const openTask = useCallback((taskId: string) => {
+    setSelectedTaskId(taskId)
+    setView('tasks')
+  }, [])
+
+  const createTaskFromChat = useCallback((goal: string, sourceSessionId: string | null) => {
+    setTaskGoal(goal)
+    setTaskSourceSessionId(sourceSessionId)
+    setSelectedTaskId(null)
+    setView('tasks')
+  }, [])
+
+  const consumePrefill = useCallback(() => {
+    setTaskGoal(null)
+    setTaskSourceSessionId(null)
+  }, [])
 
   return (
     <>
@@ -135,17 +138,21 @@ export default function App() {
         </div>
       </header>
       <div className="demo-note">
-        <span>第七课 · 对话已接入 Runtime，回复来自测试 CLI</span>
-        <span>任务、工作成果与管理入口仅保留布局</span>
+        <span>第八课 · 任务队列、Worker 与 Watchdog；对话与任务均使用测试 CLI</span>
+        <span>管理入口仍保留布局</span>
       </div>
       <div className={`layout ${view === 'admin' ? 'layout--admin' : ''}`}>
-        {view === 'workspace' && <ChatWorkspace />}
+        {view === 'workspace' && <ChatWorkspace onCreateTask={createTaskFromChat} />}
         {view === 'tasks' && (
-          <EmptyView title="任务" subtitle="执行进度与审阅结论将在后续课程接入" />
+          <TasksView
+            prefill={taskGoal}
+            sourceSessionId={taskSourceSessionId}
+            onPrefillUsed={consumePrefill}
+            initialTaskId={selectedTaskId}
+            onInitialTaskUsed={() => setSelectedTaskId(null)}
+          />
         )}
-        {view === 'deliverables' && (
-          <EmptyView title="工作成果" subtitle="交付物与关联任务将在后续课程接入" />
-        )}
+        {view === 'deliverables' && <DeliverablesView onOpenTask={openTask} />}
         {view === 'admin' && <AdminView />}
       </div>
     </>

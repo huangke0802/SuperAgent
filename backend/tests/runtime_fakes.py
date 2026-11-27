@@ -45,6 +45,14 @@ class GatedPlugin(LocalPlugin):
         return await super().cleanup(handle)
 
 
+class SlowStopPlugin(GatedPlugin):
+    """Stopping takes a while, so "stopping" is a state that can be observed."""
+
+    async def stop(self, handle, grace_seconds: float, force_grace_seconds: float) -> bool:
+        await asyncio.sleep(0.6)
+        return await super().stop(handle, grace_seconds, force_grace_seconds)
+
+
 class UnconfirmedPlugin(GatedPlugin):
     """Stop and cleanup run, but cleanup is never confirmed."""
 

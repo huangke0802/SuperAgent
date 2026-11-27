@@ -18,6 +18,11 @@ def test_migration_creates_chat_tables_on_empty_database(chat_database) -> None:
         "chat_runs",
         "chat_messages",
         "chat_usage",
+        "tasks",
+        "task_runs",
+        "task_events",
+        "task_usage",
+        "task_artifacts",
     } <= tables
     with chat_database.connect() as connection:
         version = connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
@@ -28,9 +33,71 @@ def test_migration_creates_chat_tables_on_empty_database(chat_database) -> None:
                 "AND COLUMN_NAME = 'submitted_at'"
             )
         ).one()
-    assert version == "0003"
+    assert version == "0004"
     # The write-ahead marker: absent for every run that was never handed over.
     assert tuple(column) == ("YES", 6)
+
+
+def test_task_tables_match_their_models(chat_database) -> None:
+    """The migration and the models describe the same tables, indexes and keys."""
+    from sqlalchemy import UniqueConstraint, inspect
+
+    from app.db import models
+
+    inspector = inspect(chat_database)
+    connection = chat_database.connect()
+    for model in (
+        models.Task,
+        models.TaskRun,
+        models.TaskEvent,
+        models.TaskUsage,
+        models.TaskArtifact,
+    ):
+        table = model.__table__
+        migrated = {column["name"]: column for column in inspector.get_columns(table.name)}
+        assert list(migrated) == [column.name for column in table.columns]
+        for column in table.columns:
+            assert migrated[column.name]["nullable"] == column.nullable, column.name
+            if column.name.endswith("_at") or column.name in ("created_at", "updated_at"):
+                precision = connection.execute(
+                    text(
+                        "SELECT DATETIME_PRECISION FROM information_schema.COLUMNS "
+                        "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :table "
+                        "AND COLUMN_NAME = :column"
+                    ),
+                    {"table": table.name, "column": column.name},
+                ).scalar_one()
+                assert precision == 6, (table.name, column.name)
+        indexes = {index["name"]: index for index in inspector.get_indexes(table.name)}
+        for index in table.indexes:
+            assert indexes[index.name]["column_names"] == [c.name for c in index.columns]
+        uniques = {item["name"] for item in inspector.get_unique_constraints(table.name)}
+        expected = {
+            constraint.name
+            for constraint in table.constraints
+            if isinstance(constraint, UniqueConstraint)
+        }
+        if table.name == "task_events":
+            # MySQL reports the composite uniqueness as the primary key.
+            expected.discard("uq_task_events_run_sequence")
+        assert expected <= uniques
+        # A task runs at most once; event sequences are allocated once.
+        if table.name == "task_runs":
+            assert "uq_task_runs_task" in uniques
+        if table.name == "task_events":
+            assert inspector.get_pk_constraint(table.name)["constrained_columns"] == [
+                "task_run_id",
+                "sequence",
+            ]
+        keys = {
+            (key["name"], tuple(key["constrained_columns"]), key["referred_table"])
+            for key in inspector.get_foreign_keys(table.name)
+        }
+        assert keys == {
+            (fk.name, (fk.parent.name,), fk.column.table.name)
+            for fk in table.foreign_keys
+        }
+    connection.close()
 
 
 def test_session_create_list_and_messages(chat_env) -> None:

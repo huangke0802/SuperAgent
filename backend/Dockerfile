@@ -14,6 +14,8 @@ RUN uv sync --frozen --no-dev --no-install-project
 COPY alembic.ini ./
 COPY app ./app
 COPY migrations ./migrations
+# Read-only sample input templates; TASK_TEMPLATE_ROOT points here in Compose.
+COPY task-templates ./task-templates
 
 ENV PATH="/app/.venv/bin:$PATH"
 

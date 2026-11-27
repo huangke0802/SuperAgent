@@ -72,6 +72,36 @@ class Settings(BaseSettings):
     chat_save_max_attempts: int = Field(default=3, ge=1, le=10)
     chat_heartbeat_seconds: float = Field(default=15.0, gt=0, le=120)
 
+    # 08 Tasks. One instance, one process: `task_max_concurrency` Worker slots,
+    # each running one task at a time. Never run several replicas or workers.
+    task_max_concurrency: int = Field(default=2, ge=1, le=16)
+    task_schedule_interval_seconds: float = Field(default=5.0, gt=0, le=300)
+    task_watchdog_enabled: bool = True
+    task_watchdog_interval_seconds: float = Field(default=30.0, gt=0, le=3600)
+    # A run with no new Runtime event for this long gets one reminder; it is not stopped.
+    task_watchdog_stall_seconds: float = Field(default=120.0, gt=0, le=86400)
+    # How long a stop may stay unconfirmed before the run is `interrupted`.
+    task_stop_grace_seconds: float = Field(default=10.0, gt=0, le=600)
+    # No Runtime handle within this time: the run is `interrupted`.
+    task_startup_deadline_seconds: float = Field(default=30.0, gt=0, le=600)
+    # Bounded retries of one database write, and the pause between them.
+    task_save_max_attempts: int = Field(default=3, ge=1, le=10)
+    task_save_retry_seconds: float = Field(default=1.0, ge=0, le=60)
+    # Input limits.
+    task_max_title_chars: int = Field(default=200, ge=1, le=1000)
+    task_max_goal_bytes: int = Field(default=32 * 1024, ge=1024, le=1024 * 1024)
+    task_max_acceptance_bytes: int = Field(default=32 * 1024, ge=1024, le=1024 * 1024)
+    # Read-only directory of allowed input templates; each subdirectory is one.
+    task_template_root: str = "task-templates"
+    task_max_template_bytes: int = Field(default=10 * 1024 * 1024, ge=1)
+    # What one run may save.
+    task_max_result_bytes: int = Field(default=1024 * 1024, ge=1024)
+    task_max_events_bytes: int = Field(default=1024 * 1024, ge=1024)
+    task_max_file_bytes: int = Field(default=5 * 1024 * 1024, ge=1)
+    task_max_files: int = Field(default=20, ge=1, le=1000)
+    task_max_review_bytes: int = Field(default=8 * 1024, ge=1)
+    task_max_preview_bytes: int = Field(default=200 * 1024, ge=1024)
+
     def database_url(self) -> str:
         user = quote_plus(self.db_user)
         password = quote_plus(self.db_password)

@@ -1,0 +1,8 @@
+{
+  "note": "Sample source list for the lesson. The identifiers are stable; the documents are test data.",
+  "sources": [
+    { "id": "S-001", "title": "会员有效期定义（测试数据）", "version": "2026-11-demo" },
+    { "id": "S-002", "title": "连续签到提醒阶梯（测试数据）", "version": "2026-11-demo" },
+    { "id": "S-003", "title": "断签重置规则（测试数据）", "version": "2026-11-demo" }
+  ]
+}

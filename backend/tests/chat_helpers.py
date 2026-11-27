@@ -125,6 +125,12 @@ def build_chat_env(engine, tmp_path, monkeypatch) -> TestClient:
     monkeypatch.setattr(settings, "chat_sse_queue_events", 256)
     monkeypatch.setattr(settings, "chat_sse_queue_bytes", 1024 * 1024)
     monkeypatch.setattr(settings, "chat_max_reply_bytes", 1024 * 1024)
+    # Tasks: short waits so tests do not depend on real time.
+    monkeypatch.setattr(settings, "task_schedule_interval_seconds", 0.05)
+    monkeypatch.setattr(settings, "task_watchdog_interval_seconds", 0.05)
+    monkeypatch.setattr(settings, "task_stop_grace_seconds", 3.0)
+    monkeypatch.setattr(settings, "task_startup_deadline_seconds", 5.0)
+    monkeypatch.setattr(settings, "task_save_retry_seconds", 0.05)
 
     # Hard guard: the app under test must be bound to the test schema, never to
     # the configured dev database, before any request is made.
@@ -174,8 +180,15 @@ def custom_runtime(client: TestClient, plugin_cls=None, **config_changes) -> Any
         environment_factories={"local": (lambda cfg: plugin)} if plugin is not None else None,
     )
     runtime.test_plugin = plugin
-    client.app.state.chat.runtime = runtime  # closed together with the app
-    return runtime
+    # Chat and tasks share one Runtime: hand it to both, Workers included.
+    state = client.app.state
+    state.chat.runtime = runtime
+    tasks = getattr(state, "tasks", None)
+    if tasks is not None:
+        tasks.runtime = runtime
+        for worker in tasks._workers:
+            worker.runtime = runtime
+    return runtime  # closed together with the app
 
 
 def set_limits(client: TestClient, **limits: int) -> None:

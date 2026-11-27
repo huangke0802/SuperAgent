@@ -11,7 +11,7 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from .api.routes import chat, health
+from .api.routes import chat, health, tasks
 from .chat.errors import ChatError
 from .chat.service import ChatService, chat_config_from
 from .core.config import settings
@@ -19,6 +19,9 @@ from .core.logging import configure_logging
 from .core.responses import failure, request_id_for
 from .runtime.config import runtime_config_from_settings
 from .runtime.registry import build_manager
+from .tasks.config import task_config_from
+from .tasks.errors import TaskError
+from .tasks.service import TaskService
 
 configure_logging()
 logger = logging.getLogger("superagent.api")
@@ -36,19 +39,48 @@ async def chat_lifespan(app: FastAPI) -> AsyncIterator[None]:
         heartbeat_seconds=settings.chat_heartbeat_seconds,
     )
     app.state.chat = service
+    task_service = TaskService(
+        task_config_from(settings, runtime.config),
+        runtime,
+        scan_seconds=settings.task_schedule_interval_seconds,
+        watchdog_enabled=settings.task_watchdog_enabled,
+        watchdog_interval_seconds=settings.task_watchdog_interval_seconds,
+    )
+    app.state.tasks = task_service
     recovered = await service.start()
     if recovered:
         logger.info(
             "chat startup recovery finished",
             extra={"event_type": "chat_recovery", "error_category": "service_interrupted"},
         )
+    interrupted = await task_service.start()
+    if interrupted:
+        logger.info(
+            "task startup recovery finished",
+            extra={"event_type": "task_recovery", "error_category": "service_interrupted"},
+        )
     try:
         yield
     finally:
-        # Stops the display tasks; the Runtime then stops and cleans every run.
+        # In-flight work is left in the database; the Runtime then stops and cleans every run.
+        await task_service.shutdown()
         await service.shutdown()
-        await service.runtime.close()
-        logger.info("runtime closed", extra={"event_type": "runtime_close"})
+        closed = await service.runtime.close()
+        unconfirmed = list(closed.get("unconfirmed_resources") or [])
+        logger.info(
+            "runtime closed",
+            extra={
+                "event_type": "runtime_close",
+                "stopped_runs": closed.get("stopped_runs"),
+                "unconfirmed_resources": len(unconfirmed),
+            },
+        )
+        if unconfirmed:
+            # Not a promise that everything stopped: what to check is recorded here.
+            logger.error(
+                "runtime resources unconfirmed after close",
+                extra={"event_type": "runtime_close_unconfirmed", "resource_refs": unconfirmed},
+            )
 
 
 def create_app(*, chat_enabled: bool = True) -> FastAPI:
@@ -56,10 +88,15 @@ def create_app(*, chat_enabled: bool = True) -> FastAPI:
     app.include_router(health.router, prefix="/api/v1")
     if chat_enabled:
         app.include_router(chat.router, prefix="/api/v1")
+        app.include_router(tasks.router, prefix="/api/v1")
         app.router.lifespan_context = chat_lifespan
 
     @app.exception_handler(ChatError)
     async def chat_error_handler(request: Request, exc: ChatError) -> Any:
+        return failure(request, exc.status_code, exc.code, exc.message, exc.data)
+
+    @app.exception_handler(TaskError)
+    async def task_error_handler(request: Request, exc: TaskError) -> Any:
         return failure(request, exc.status_code, exc.code, exc.message, exc.data)
 
     @app.middleware("http")

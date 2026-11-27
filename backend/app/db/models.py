@@ -1,16 +1,20 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from typing import Any
 
 from sqlalchemy import (
     JSON,
     BigInteger,
     Boolean,
-DateTime,
+    DateTime,
+    ForeignKey,
     Index,
+    Integer,
     Numeric,
     String,
     Text,
+    UniqueConstraint,
     func,
 )
 from sqlalchemy.dialects.mysql import DATETIME as MYSQL_DATETIME
@@ -117,8 +121,6 @@ class ChatMessage(Base):
     error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
     error_message: Mapped[str | None] = mapped_column(String(255), nullable=True)
     created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
-
-
 class ChatUsage(Base):
     """Usage of one chat run. Missing values stay null; they are never 0."""
 
@@ -140,3 +142,150 @@ class ChatUsage(Base):
     is_estimated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     price_source: Mapped[str | None] = mapped_column(String(120), nullable=True)
     price_version: Mapped[str | None] = mapped_column(String(255), nullable=True)
+
+
+class Task(Base):
+    """One queued unit of work. `running` only means it was claimed, never that the CLI runs."""
+
+    __tablename__ = "tasks"
+    __table_args__ = (
+        Index("ix_tasks_identity_created", "identity_id", "created_at", "id"),
+        Index("ix_tasks_status_created", "status", "created_at", "id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    identity_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    goal: Mapped[str] = mapped_column(_LONG_TEXT, nullable=False)
+    acceptance_criteria: Mapped[list[Any]] = mapped_column(JSON, nullable=False)
+    # Where the task came from and what it was given. Associations only.
+    source_session_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    input_template_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    parent_task_id: Mapped[str | None] = mapped_column(
+        String(32), ForeignKey("tasks.id", name="fk_tasks_parent"), nullable=True
+    )
+    # queued | running | succeeded | failed | cancelled | interrupted
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    # A stop was asked for. The Task stays `running` until the exit is confirmed.
+    stop_requested: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # user_cancelled | timeout. The first reason registered is the one kept.
+    stop_reason: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    stop_requested_at: Mapped[datetime | None] = mapped_column(_TIMESTAMP, nullable=True)
+    # Set once by the Watchdog when the total time limit was reached.
+    timeout_requested: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # pending | accepted | changes_requested. Independent of the execution status.
+    review_status: Mapped[str] = mapped_column(String(24), nullable=False, default="pending")
+    reviewer: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    reviewed_at: Mapped[datetime | None] = mapped_column(_TIMESTAMP, nullable=True)
+    review_comment: Mapped[str | None] = mapped_column(_LONG_TEXT, nullable=True)
+    # Internal: which Worker slot of this instance claimed the task.
+    claimed_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    claimed_at: Mapped[datetime | None] = mapped_column(_TIMESTAMP, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(_TIMESTAMP, nullable=True)
+
+
+class TaskRun(Base):
+    """The single execution of a task: exactly one Runtime run, read by one Worker."""
+
+    __tablename__ = "task_runs"
+    __table_args__ = (UniqueConstraint("task_id", name="uq_task_runs_task"),)
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    task_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("tasks.id", name="fk_task_runs_task"), nullable=False
+    )
+    runtime_run_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # What the CLI actually returned. Stored as a fact, not as a promise to resume.
+    cli_session_ref: Mapped[str | None] = mapped_column(String(191), nullable=True)
+    cli: Mapped[str] = mapped_column(String(32), nullable=False)
+    model: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    environment: Mapped[str] = mapped_column(String(32), nullable=False)
+    # Internal only; never sent to the browser.
+    workspace_ref: Mapped[str] = mapped_column(String(512), nullable=False)
+    config_snapshot: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    # running | stopping | succeeded | failed | cancelled | interrupted
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+    # Set when the Runtime reported `started`: the CLI was launched.
+    started_at: Mapped[datetime | None] = mapped_column(_TIMESTAMP, nullable=True)
+    # Moved only by new Runtime events. Reminders and polling are not activity.
+    last_activity_at: Mapped[datetime | None] = mapped_column(_TIMESTAMP, nullable=True)
+    stall_warned_at: Mapped[datetime | None] = mapped_column(_TIMESTAMP, nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(_TIMESTAMP, nullable=True)
+    result: Mapped[str | None] = mapped_column(_LONG_TEXT, nullable=True)
+    truncated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    error_category: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    error_message: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # False until the Runtime confirmed the process or container is gone.
+    cleanup_confirmed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # Internal only: the resource to check when cleanup was not confirmed.
+    resource_ref: Mapped[str | None] = mapped_column(String(191), nullable=True)
+
+
+class TaskEvent(Base):
+    """Saved output of one run. Worker events and Watchdog reminders share the sequence."""
+
+    __tablename__ = "task_events"
+    __table_args__ = (
+        UniqueConstraint("task_run_id", "sequence", name="uq_task_events_run_sequence"),
+    )
+
+    task_run_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("task_runs.id", name="fk_task_events_run"), primary_key=True
+    )
+    sequence: Mapped[int] = mapped_column(Integer, primary_key=True)
+    # started | output | warning | error | finished
+    type: Mapped[str] = mapped_column(String(16), nullable=False)
+    category: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    content: Mapped[str] = mapped_column(_LONG_TEXT, nullable=False, default="")
+    truncated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+
+
+class TaskUsage(Base):
+    """Usage of one task run. Missing values stay null; they are never 0."""
+
+    __tablename__ = "task_usage"
+
+    run_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("task_runs.id", name="fk_task_usage_run"), primary_key=True
+    )
+    cli: Mapped[str] = mapped_column(String(32), nullable=False)
+    model: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    # cumulative | delta | unknown
+    aggregation: Mapped[str] = mapped_column(String(16), nullable=False)
+    input_tokens: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    output_tokens: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    cache_read_tokens: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    cache_write_tokens: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    source: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    cost: Mapped[float | None] = mapped_column(Numeric(18, 8), nullable=True)
+    currency: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    cost_source: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    is_estimated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    price_source: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    price_version: Mapped[str | None] = mapped_column(String(255), nullable=True)
+
+
+class TaskArtifact(Base):
+    """A real regular file the CLI delivered, copied into controlled storage."""
+
+    __tablename__ = "task_artifacts"
+    __table_args__ = (Index("ix_task_artifacts_run", "task_run_id", "created_at"),)
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    task_run_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("task_runs.id", name="fk_task_artifacts_run"), nullable=False
+    )
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    # code | markdown | text | data | html | binary
+    type: Mapped[str] = mapped_column(String(16), nullable=False)
+    # Controlled path relative to the artifact root. Internal only.
+    storage_path: Mapped[str] = mapped_column(String(512), nullable=False)
+    size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+
+

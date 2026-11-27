@@ -151,7 +151,11 @@ function mergeRows(history: ChatMessage[], pending: Pending | null): Row[] {
   return rows
 }
 
-export function ChatWorkspace() {
+export function ChatWorkspace({
+  onCreateTask,
+}: {
+  onCreateTask?: (goal: string, sourceSessionId: string | null) => void
+}) {
   const [sessions, setSessions] = useState<ChatSession[] | null>(null)
   const [sessionId, setSessionId] = useState<string | null>(null)
   const [history, setHistory] = useState<MessagesResponse | null>(null)
@@ -612,6 +616,16 @@ export function ChatWorkspace() {
               {generating ? '生成中 · Enter 换行，点击按钮停止' : 'Enter 发送 · Shift+Enter 换行'}
             </span>
             <div className="composer__actions">
+              {onCreateTask && draft.trim() && !generating && (
+                <button
+                  className="cv-button cv-button--sm cv-button--ghost"
+                  type="button"
+                  title="把当前输入作为任务目标，在任务页确认后提交"
+                  onClick={() => onCreateTask(draft.trim(), sessionId)}
+                >
+                  转为任务
+                </button>
+              )}
               {generating ? (
                 <button
                   className="send is-stop"
