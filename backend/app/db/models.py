@@ -289,3 +289,66 @@ class TaskArtifact(Base):
     created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
 
 
+class Automation(Base):
+    """A saved schedule. It creates ordinary Tasks; it never launches a CLI."""
+
+    __tablename__ = "automations"
+    __table_args__ = (
+        Index("ix_automations_identity_created", "identity_id", "created_at", "id"),
+        Index("ix_automations_due", "enabled", "next_run_at", "id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    identity_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    goal: Mapped[str] = mapped_column(_LONG_TEXT, nullable=False)
+    acceptance_criteria: Mapped[list[Any]] = mapped_column(JSON, nullable=False)
+    input_template_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    # once | recurring
+    type: Mapped[str] = mapped_column(String(16), nullable=False)
+    timezone: Mapped[str] = mapped_column(String(64), nullable=False)
+    run_at: Mapped[datetime | None] = mapped_column(_TIMESTAMP, nullable=True)
+    cron: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    next_run_at: Mapped[datetime | None] = mapped_column(_TIMESTAMP, nullable=True)
+    overlap_policy: Mapped[str] = mapped_column(String(16), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+
+
+class AutomationRun(Base):
+    """One scheduled point's decision. Created records may point at one Task."""
+
+    __tablename__ = "automations_runs"
+    __table_args__ = (
+        UniqueConstraint("automation_id", "scheduled_at", name="uq_automation_runs_point"),
+        Index("ix_automation_runs_history", "automation_id", "scheduled_at", "id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    automation_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("automations.id", name="fk_automation_runs_automation"), nullable=False
+    )
+    scheduled_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+    fired_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+    # created | skipped
+    result: Mapped[str] = mapped_column(String(16), nullable=False)
+    task_id: Mapped[str | None] = mapped_column(
+        String(32), ForeignKey("tasks.id", name="fk_automation_runs_task"), nullable=True
+    )
+    # A skipped run points at the created record that blocked it. Resolution
+    # must target that created record, never the skipped record itself.
+    blocking_run_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    reason: Mapped[str | None] = mapped_column(_LONG_TEXT, nullable=True)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    # Snapshot of what was in force at this scheduled point.
+    goal: Mapped[str] = mapped_column(_LONG_TEXT, nullable=False)
+    acceptance_criteria: Mapped[list[Any]] = mapped_column(JSON, nullable=False)
+    input_template_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    overlap_resolved_at: Mapped[datetime | None] = mapped_column(_TIMESTAMP, nullable=True)
+    resolved_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    resolution_note: Mapped[str | None] = mapped_column(_LONG_TEXT, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+
+

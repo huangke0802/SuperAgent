@@ -11,7 +11,10 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from .api.routes import chat, health, tasks
+from .api.routes import automations, chat, health, tasks
+from .automation.config import automation_config_from
+from .automation.errors import AutomationError
+from .automation.service import AutomationService
 from .chat.errors import ChatError
 from .chat.service import ChatService, chat_config_from
 from .core.config import settings
@@ -39,14 +42,21 @@ async def chat_lifespan(app: FastAPI) -> AsyncIterator[None]:
         heartbeat_seconds=settings.chat_heartbeat_seconds,
     )
     app.state.chat = service
+    task_cfg = task_config_from(settings, runtime.config)
     task_service = TaskService(
-        task_config_from(settings, runtime.config),
+        task_cfg,
         runtime,
         scan_seconds=settings.task_schedule_interval_seconds,
         watchdog_enabled=settings.task_watchdog_enabled,
         watchdog_interval_seconds=settings.task_watchdog_interval_seconds,
     )
     app.state.tasks = task_service
+    automation_service = AutomationService(
+        automation_config_from(settings, task_cfg),
+        task_service,
+        scan_seconds=settings.automation_scan_interval_seconds,
+    )
+    app.state.automations = automation_service
     recovered = await service.start()
     if recovered:
         logger.info(
@@ -59,10 +69,12 @@ async def chat_lifespan(app: FastAPI) -> AsyncIterator[None]:
             "task startup recovery finished",
             extra={"event_type": "task_recovery", "error_category": "service_interrupted"},
         )
+    await automation_service.start()
     try:
         yield
     finally:
         # In-flight work is left in the database; the Runtime then stops and cleans every run.
+        await automation_service.shutdown()
         await task_service.shutdown()
         await service.shutdown()
         closed = await service.runtime.close()
@@ -89,6 +101,7 @@ def create_app(*, chat_enabled: bool = True) -> FastAPI:
     if chat_enabled:
         app.include_router(chat.router, prefix="/api/v1")
         app.include_router(tasks.router, prefix="/api/v1")
+        app.include_router(automations.router, prefix="/api/v1")
         app.router.lifespan_context = chat_lifespan
 
     @app.exception_handler(ChatError)
@@ -97,6 +110,10 @@ def create_app(*, chat_enabled: bool = True) -> FastAPI:
 
     @app.exception_handler(TaskError)
     async def task_error_handler(request: Request, exc: TaskError) -> Any:
+        return failure(request, exc.status_code, exc.code, exc.message, exc.data)
+
+    @app.exception_handler(AutomationError)
+    async def automation_error_handler(request: Request, exc: AutomationError) -> Any:
         return failure(request, exc.status_code, exc.code, exc.message, exc.data)
 
     @app.middleware("http")

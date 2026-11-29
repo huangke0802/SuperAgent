@@ -23,6 +23,8 @@ def test_migration_creates_chat_tables_on_empty_database(chat_database) -> None:
         "task_events",
         "task_usage",
         "task_artifacts",
+        "automations",
+        "automations_runs",
     } <= tables
     with chat_database.connect() as connection:
         version = connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
@@ -33,7 +35,7 @@ def test_migration_creates_chat_tables_on_empty_database(chat_database) -> None:
                 "AND COLUMN_NAME = 'submitted_at'"
             )
         ).one()
-    assert version == "0004"
+    assert version == "0005"
     # The write-ahead marker: absent for every run that was never handed over.
     assert tuple(column) == ("YES", 6)
 
@@ -52,6 +54,8 @@ def test_task_tables_match_their_models(chat_database) -> None:
         models.TaskEvent,
         models.TaskUsage,
         models.TaskArtifact,
+        models.Automation,
+        models.AutomationRun,
     ):
         table = model.__table__
         migrated = {column["name"]: column for column in inspector.get_columns(table.name)}

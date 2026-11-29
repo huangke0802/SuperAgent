@@ -17,7 +17,7 @@ from typing import Any
 
 from ..chat.storage import iso
 from ..db import session as db_session
-from ..db.models import utc_now
+from ..db.models import Task, utc_now
 from ..runtime.manager import RuntimeManager
 from .config import TaskConfig
 from .errors import TaskError
@@ -220,9 +220,8 @@ class TaskService:
             raise _invalid(["acceptance_criteria"], "too_long")
         return criteria
 
-    def create(self, payload: object) -> dict[str, Any]:
-        from .storage import TaskDraft
-
+    def _prepare_draft(self, payload: object) -> TaskDraft:
+        """Validate one create request. No database work happens here."""
         if not isinstance(payload, dict):
             raise _invalid(["body"], "dict_type")
         goal = payload.get("goal")
@@ -246,7 +245,7 @@ class TaskService:
             or template_dir(self.cfg.template_root, template_id) is None
         ):
             raise TaskError(404, "INPUT_TEMPLATE_NOT_FOUND", "输入模板不存在")
-        draft = TaskDraft(
+        return TaskDraft(
             title=title or title_from_goal(goal, self.cfg.max_title_chars),
             goal=goal,
             acceptance_criteria=criteria,
@@ -256,25 +255,40 @@ class TaskService:
             input_template_id=template_id,
             parent_task_id=_optional_id(payload.get("parent_task_id"), ["parent_task_id"]),
         )
+
+    @staticmethod
+    def _created_payload(task: Task, criteria: tuple[str, ...]) -> dict[str, Any]:
+        return {
+            "task_id": task.id,
+            "status": task.status,
+            "created_at": iso(task.created_at),
+            # The task was created; the employee is asked to add criteria.
+            "acceptance_missing": not criteria,
+        }
+
+    def create_in(self, db, draft: TaskDraft) -> Task:  # noqa: ANN001
+        """Insert one queued Task in the caller's transaction; never commit here.
+
+        Automation uses this after re-reading its own locked row, so the trigger
+        decision, the Task and the next run time share one atomic commit.
+        """
+        if draft.source_session_id and not session_exists(
+            db, self.cfg.identity_id, draft.source_session_id
+        ):
+            raise TaskError(404, "SESSION_NOT_FOUND", "来源会话不存在")
+        if draft.parent_task_id and parent_state(
+            db, self.cfg.identity_id, draft.parent_task_id
+        ) != "ok":
+            raise TaskError(
+                409, "PARENT_TASK_UNFINISHED", "父任务运行与清理结束后才能创建关联任务"
+            )
+        return create_task(db, self.cfg.identity_id, draft, self.clock())
+
+    def create(self, payload: object) -> dict[str, Any]:
+        draft = self._prepare_draft(payload)
         with db_session.SessionLocal() as db, db.begin():
-            if draft.source_session_id and not session_exists(
-                db, self.cfg.identity_id, draft.source_session_id
-            ):
-                raise TaskError(404, "SESSION_NOT_FOUND", "来源会话不存在")
-            if draft.parent_task_id and parent_state(
-                db, self.cfg.identity_id, draft.parent_task_id
-            ) != "ok":
-                raise TaskError(
-                    409, "PARENT_TASK_UNFINISHED", "父任务运行与清理结束后才能创建关联任务"
-                )
-            task = create_task(db, self.cfg.identity_id, draft, self.clock())
-            return {
-                "task_id": task.id,
-                "status": task.status,
-                "created_at": iso(task.created_at),
-                # The task was created; the employee is asked to add criteria.
-                "acceptance_missing": not criteria,
-            }
+            task = self.create_in(db, draft)
+        return self._created_payload(task, draft.acceptance_criteria)
 
     # ----- reads ---------------------------------------------------------
 

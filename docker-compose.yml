@@ -70,6 +70,10 @@ services:
       TASK_MAX_REVIEW_BYTES: ${TASK_MAX_REVIEW_BYTES:-8192}
       TASK_MAX_PREVIEW_BYTES: ${TASK_MAX_PREVIEW_BYTES:-204800}
       TASK_TEMPLATE_ROOT: /app/task-templates
+      # 09 Automation: one scanner in the same backend process.
+      AUTOMATION_SCAN_INTERVAL_SECONDS: ${AUTOMATION_SCAN_INTERVAL_SECONDS:-30}
+      AUTOMATION_SCAN_BATCH: ${AUTOMATION_SCAN_BATCH:-20}
+      AUTOMATION_MAX_REVIEW_NOTE_CHARS: ${AUTOMATION_MAX_REVIEW_NOTE_CHARS:-2000}
     volumes:
       # Keeps CLI session files when the backend container is recreated, so
       # existing chats can continue. Only used while RUNTIME_WORKSPACE_ROOT

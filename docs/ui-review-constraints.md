@@ -1,6 +1,6 @@
 # SuperAgent UI 开发约束
 
-本文件用于 `frontend` 的界面开发自查、AI 生成 UI、PR checklist 和人工 UI Review。设计 token 位于 `src/styles/tokens.css`，基础控件样式位于 `src/styles/ui.css`（`cv-*` class）。当前前端是 React 18 + Vite + TypeScript：`src/App.tsx` 负责外壳与视图切换，业务组件在 `src/components/`（`ChatWorkspace.tsx`、`TasksView.tsx`、`DeliverablesView.tsx`、`ServiceStatus.tsx`）。
+本文件用于 `frontend` 的界面开发自查、AI 生成 UI、PR checklist 和人工 UI Review。设计 token 位于 `src/styles/tokens.css`，基础控件样式位于 `src/styles/ui.css`（`cv-*` class）。当前前端是 React 18 + Vite + TypeScript：`src/App.tsx` 负责外壳与视图切换，业务组件在 `src/components/`（`ChatWorkspace.tsx`、`TasksView.tsx`、`DeliverablesView.tsx`、`AutomationsView.tsx`、`ServiceStatus.tsx`）。
 
 本文件优先于通用 UI/UX skill 或通用设计系统建议。通用 skill 只能作为不冲突的可访问性、交互质量补充，不能覆盖本项目的 token、控件样式和约束。
 
@@ -13,6 +13,7 @@
 - `.cv-mono` 原本只在规则里被引用而没有定义，已补在 `ui.css` 末尾（`--font-mono` + `tabular-nums`）。
 - 工作台（`ChatWorkspace.tsx`）是新规则的第一处落地：横幅内的按钮用 `.cv-button`，会话状态用 `.cv-status`，数字用 `.cv-mono`。存量外壳（`.new-chat`、`.send`、`.thread`、气泡）继续使用 `workspace.css` 的黑白变量。
 - 第 08 节任务与工作成果页（`TasksView.tsx`、`DeliverablesView.tsx`）同理：按钮/分段/状态/滚动条/等宽数字使用 `cv-*`，新增的任务样式写在 `app.css` 并只使用 `tokens.css` 变量；任务状态用 `.cv-status` 点彩，不用大面积彩色底。任务页用轮询读取状态，不新增 SSE；页面隐藏、切换、卸载或任务进入终态时停止轮询，请求失败保留上次内容。
+- 第 09 节自动化页（`AutomationsView.tsx`）沿用同一套 `cv-*` 与 token 约束：模板选择用 `.cv-select` + `.cv-menu`，计划类型用 `.cv-segmented`，触发结果用 `.cv-status` 点彩，IDs/时间用 `.cv-mono`，滚动区域加 `cv-scrollbar-thin`。5 秒轮询在页面隐藏、切换或卸载时停止；失败保留上次内容。核查解除强调人工责任确认，不把勾选框画成系统自动清理。
 - `fonts.css` 依赖 `@fontsource/ibm-plex-sans`、`@fontsource/ibm-plex-mono`，`package.json` 未声明这两个依赖；引入 `fonts.css` 前必须先安装并声明，否则构建失败。
 - `subtitle-window.css` 是字幕浮窗样式，本仓库没有使用方，暂不引入。
 - 没有 `src/components/ui`（无 React 封装组件），没有 `/dev/ui-kit`，没有 `check:ui-constraints` 和 `typecheck` 脚本。类型检查由 `npm run build` 中的 `tsc --noEmit` 完成。

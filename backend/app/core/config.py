@@ -102,6 +102,11 @@ class Settings(BaseSettings):
     task_max_review_bytes: int = Field(default=8 * 1024, ge=1)
     task_max_preview_bytes: int = Field(default=200 * 1024, ge=1024)
 
+    # 09 Automation: one scanner in the same process; it only creates Tasks.
+    automation_scan_interval_seconds: float = Field(default=30.0, gt=0, le=3600)
+    automation_scan_batch: int = Field(default=20, ge=1, le=200)
+    automation_max_review_note_chars: int = Field(default=2000, ge=1, le=2000)
+
     def database_url(self) -> str:
         user = quote_plus(self.db_user)
         password = quote_plus(self.db_password)

@@ -1,13 +1,15 @@
 import { useCallback, useState } from 'react'
+import { AutomationsView } from './components/AutomationsView'
 import { ChatWorkspace } from './components/ChatWorkspace'
 import { DeliverablesView } from './components/DeliverablesView'
 import { TasksView } from './components/TasksView'
 
-type ViewKey = 'workspace' | 'tasks' | 'deliverables' | 'admin'
+type ViewKey = 'workspace' | 'tasks' | 'automations' | 'deliverables' | 'admin'
 
 const NAV_ITEMS: { key: ViewKey; label: string }[] = [
   { key: 'workspace', label: '工作台' },
   { key: 'tasks', label: '任务' },
+  { key: 'automations', label: '自动化' },
   { key: 'deliverables', label: '工作成果' },
   { key: 'admin', label: '管理' },
 ]
@@ -138,7 +140,7 @@ export default function App() {
         </div>
       </header>
       <div className="demo-note">
-        <span>第八课 · 任务队列、Worker 与 Watchdog；对话与任务均使用测试 CLI</span>
+        <span>第九课 · 自动化调度、补跑与重叠处理；对话与任务均使用测试 CLI</span>
         <span>管理入口仍保留布局</span>
       </div>
       <div className={`layout ${view === 'admin' ? 'layout--admin' : ''}`}>
@@ -152,6 +154,7 @@ export default function App() {
             onInitialTaskUsed={() => setSelectedTaskId(null)}
           />
         )}
+        {view === 'automations' && <AutomationsView onOpenTask={openTask} />}
         {view === 'deliverables' && <DeliverablesView onOpenTask={openTask} />}
         {view === 'admin' && <AdminView />}
       </div>

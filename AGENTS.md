@@ -19,7 +19,8 @@
 - 没有 `/dev/ui-kit`，没有 `check:ui-constraints` 或 `typecheck` 脚本。
 - `tokens.css` 和 `ui.css` 已在 `main.tsx` 引入（先于 `workspace.css`），`cv-*` class 在运行时生效，可以且应当直接使用。`fonts.css`、`subtitle-window.css` 仍未引入；存量页面样式来自 `workspace.css`、`demo-overrides.css`、`app.css`。
 - 工作台页面在 `frontend/src/components/ChatWorkspace.tsx`（对话、消息、横幅），请求与 SSE 解析在 `frontend/src/api/chat.ts`。第 08 节新增 `TasksView.tsx`（任务列表/创建/详情）、`DeliverablesView.tsx`（交付文件）和 `frontend/src/api/tasks.ts`；`App.tsx` 负责视图切换和 Chat 到任务的预填跳转。任务页用 3 秒轮询读取服务端状态，不新增任务 SSE。
-- `frontend/src/api/tasks.ts` 从 `./chat.ts` 导入错误类型时带 `.ts` 扩展名，因为 Node 原生测试运行器直接执行这些文件；Vite 和 `tsc --noEmit`（`allowImportingTsExtensions`）都接受。
+- 第 09 节新增 `AutomationsView.tsx`（配置/预览/启停/历史/中断核查）和 `frontend/src/api/automations.ts`；`App.tsx` 负责自动化视图与“打开关联 Task”跳转复用。自动化页用 5 秒轮询，页面隐藏、卸载或切换视图时停止，不新增 SSE。
+- `frontend/src/api/tasks.ts` 和 `frontend/src/api/automations.ts` 从 `./chat.ts` 导入错误类型时带 `.ts` 扩展名，因为 Node 原生测试运行器直接执行这些文件；Vite 和 `tsc --noEmit`（`allowImportingTsExtensions`）都接受。
 - 存量外壳（`.thread`、`.new-chat`、`.send`、`.bubble`）使用 `workspace.css` 的黑白变量，不必迁移；新控件（横幅按钮、状态、等宽数字）使用 `cv-*`。两套变量不要在同一个控件内混用。
 - 新增的错误提示没有红色可用：`workspace.css` 没有错误色变量，新样式需要错误色时用 `tokens.css` 的 `--color-danger`，并在整个控件上统一使用 `tokens.css` 变量。
 - `fonts.css` 引用 `@fontsource/ibm-plex-sans` 和 `@fontsource/ibm-plex-mono`，这两个包没有在 `package.json` 声明；直接引入会导致构建失败。
@@ -41,4 +42,4 @@
 
 ## 验证
 
-UI 改动完成后，在 `frontend` 目录运行 `npm run build`。该命令先执行 `tsc --noEmit`，再执行 `vite build`；类型检查已包含在构建中。请求层改动再运行 `npm test`（Node 内置测试运行器）。新增任务相关样式写在 `app.css`，只使用 `tokens.css` 变量，不与 `workspace.css` 的旧变量混用。
+UI 改动完成后，在 `frontend` 目录运行 `npm run build`。该命令先执行 `tsc --noEmit`，再执行 `vite build`；类型检查已包含在构建中。请求层改动再运行 `npm test`（Node 内置测试运行器）。新增任务与自动化相关样式写在 `app.css`，只使用 `tokens.css` 变量，不与 `workspace.css` 的旧变量混用。

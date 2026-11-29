@@ -1,6 +1,6 @@
 # super-agent-python 应用平台
 
-“搭起控制面”的 Python 项目初始化与插件化 CLI Runtime。第 05 节实现浏览器 → Python → MySQL 的最小真实链路：FastAPI 存活/就绪接口、SQLAlchemy 与 Alembic 迁移、工作台页面外壳和单机 Docker Compose 部署。第 06 节在进程内加入运行管理器、Mock/Claude CLI 适配与 Local/Docker 执行插件。第 07 节在工作台接入对话：会话与消息存入 MySQL，每次发送创建一个 Chat Run 并交给 Runtime 执行，回复经 SSE 逐段显示，可停止，刷新后从数据库读取历史。第 08 节加入任务队列、Worker 与 Watchdog：任务排队、领取、执行、停止、审阅与交付文件都落在 MySQL；页面用轮询读取最新状态，不新增任务 SSE。仓库不实现账号、自建 Agent Loop 或模型 API 适配器；Mock 输出只是测试数据，不展示伪造的真实成果或用量。
+“搭起控制面”的 Python 项目初始化与插件化 CLI Runtime。第 05 节实现浏览器 → Python → MySQL 的最小真实链路：FastAPI 存活/就绪接口、SQLAlchemy 与 Alembic 迁移、工作台页面外壳和单机 Docker Compose 部署。第 06 节在进程内加入运行管理器、Mock/Claude CLI 适配与 Local/Docker 执行插件。第 07 节在工作台接入对话：会话与消息存入 MySQL，每次发送创建一个 Chat Run 并交给 Runtime 执行，回复经 SSE 逐段显示，可停止，刷新后从数据库读取历史。第 08 节加入任务队列、Worker 与 Watchdog：任务排队、领取、执行、停止、审阅与交付文件都落在 MySQL；页面用轮询读取最新状态，不新增任务 SSE。第 09 节加入 Automation：保存一次性或五段 Cron 时间规则，到点在同一事务中创建普通 Task，继续由第 08 节执行；页面提供预览、启停、触发历史与中断核查。仓库不实现账号、自建 Agent Loop 或模型 API 适配器；Mock 输出只是测试数据，不展示伪造的真实成果或用量。
 
 ## 技术栈与目录
 
@@ -17,10 +17,11 @@
 ```text
 .
 ├── backend/
-│   ├── app/                    # main.py、api/、core/、db/、runtime/、chat/、tasks/
+│   ├── app/                    # main.py、api/、core/、db/、runtime/、chat/、tasks/、automation/
 │   │   ├── runtime/            # 契约、管理器、适配器、环境插件、Mock CLI、演示
 │   │   ├── chat/               # 对话服务、SSE 队列、存储、用量、运维工具
-│   │   └── tasks/              # 队列存储、Worker、Watchdog、模板、文件、审阅
+│   │   ├── tasks/              # 队列存储、Worker、Watchdog、模板、文件、审阅
+│   │   └── automation/         # 时间规则、扫描器、触发事务、历史与中断核查
 │   ├── task-templates/         # 只读样例模板（代码资料 / 内容资料）
 │   │   ├── membership-code/
 │   │   └── membership-content/
@@ -33,8 +34,8 @@
 │   └── runtime.Dockerfile      # 轻量 Mock Runtime 镜像
 ├── frontend/
 │   ├── src/                    # 页面、组件、API 请求（含 SSE 解析）与样式
-│   │   └── components/         # ChatWorkspace、TasksView、DeliverablesView、ServiceStatus
-│   ├── tests/                  # SSE 解析、任务请求层与错误处理的 Node 内置测试
+│   │   └── components/         # ChatWorkspace、TasksView、DeliverablesView、AutomationsView、ServiceStatus
+│   ├── tests/                  # SSE 解析、任务/自动化请求层与错误处理的 Node 内置测试
 │   ├── public/                 # 课程 Demo 的标识资源
 │   ├── index.html
 │   ├── package.json
@@ -233,7 +234,7 @@ cd backend && RUN_DOCKER_INTEGRATION=1 uv run pytest tests/test_runtime_docker.p
 
 ### 启动与迁移
 
-- 本机：按“本地开发”执行即可。`alembic upgrade head` 依次执行 `0001`（系统元数据）、`0002`（`chat_sessions`、`chat_runs`、`chat_messages`、`chat_usage`）、`0003`（`chat_runs.submitted_at`，可空，已有行为 `NULL`）和 `0004`（`tasks`、`task_runs`、`task_events`、`task_usage`、`task_artifacts`）。迁移与应用启动分离，启动后端不会自动建表。
+- 本机：按“本地开发”执行即可。`alembic upgrade head` 依次执行 `0001`（系统元数据）、`0002`（`chat_sessions`、`chat_runs`、`chat_messages`、`chat_usage`）、`0003`（`chat_runs.submitted_at`，可空，已有行为 `NULL`）、`0004`（`tasks`、`task_runs`、`task_events`、`task_usage`、`task_artifacts`）和 `0005`（`automations`、`automations_runs`）。迁移与应用启动分离，启动后端不会自动建表。
 - Compose：按“Docker Compose 部署”执行。Compose 只把数据库、日志以及下面列出的 Runtime 和 Chat 变量传给后端容器，不会把整个 `.env` 交给容器（其中有宿主机端口和 root 密码）。会话工作区放在命名卷 `runtime_workspaces`，后端容器重建后已有对话仍可续聊；`docker compose down -v` 会连同它一起删除。
 
 ### 接口
@@ -362,7 +363,7 @@ docker compose exec backend python -m app.chat.maintenance list
 - 慢客户端导致展示队列断开：只在自动化测试中验证。
 - Compose 下的浏览器操作：只验证了静态资源加载和接口经 Nginx 的转发，没有在浏览器里走完整流程。
 
-开发库 `superagent` 当时处于 `0002`，聊天表为空。本机联调前需先执行 `alembic upgrade head` 应用 `0003`（新增一个可空列）和 `0004`（任务相关五张表）。
+开发库 `superagent` 当时处于 `0002`，聊天表为空。本机联调前需先执行 `alembic upgrade head` 应用 `0003`（新增一个可空列）、`0004`（任务相关五张表）和 `0005`（自动化相关两张表）。
 
 ### 已知限制
 
@@ -474,13 +475,70 @@ Compose 只显式传入上表变量，并把模板目录固定为镜像内的 `/
 
 未执行：真实 Claude Code（没有账号授权与费用确认）；Docker 插件环境下的任务；真实崩溃后 Watchdog 全链路（只在自动化测试中用可控时钟与受控故障验证）。
 
+## 定时创建任务 Automation（第 09 节）
+
+Automation 只决定“何时创建普通 Task”：员工保存目标、验收要求、输入模板和时间规则；扫描器到点后在**同一事务**中写触发记录、创建第 08 节的 `queued` Task、推进下一次时间。Task 后续仍由第 08 节的 Worker/Watchdog 执行，Automation 不启动 CLI、不新建队列、不重试已执行的 Task。单实例、单进程，默认 Mock CLI + Local。
+
+自动化计划不接收浏览器指定的身份、程序、宿主路径、环境变量、模型凭据或挂载参数；编辑、启停、触发和核查都按服务端身份隔离。
+
+### 数据与时间规则
+
+`0005` 建立 `automations`（配置、版本、下一次时间、启停状态）和 `automations_runs`（每次计划点的决定、快照、关联 Task、核查字段）。`(automation_id, scheduled_at)` 唯一；时间与任务一致，存 naive UTC，时区另存 IANA 名称。
+
+- `once`：请求带 ISO 8601 `run_at`（必须有 UTC 偏移）和 IANA `timezone`。服务端核对偏移确实符合该时区当时刻的偏移，拒绝错误偏移、不存在或过去的本地时间；存 UTC。
+- `recurring`：只收五段 Cron（分钟、小时、日期、月份、星期），支持数值、`*`、列表、范围和步长，周日为 `0` 或 `7`；拒绝秒、年份和非标准扩展。日期与星期都受限时取 OR，任一为 `*` 时由另一字段决定。
+- 循环规则沿 UTC 分钟时间线匹配当地 Cron：夏令时跳过的当地分钟不触发；回拨重复的当地分钟对应两个不同 UTC 点，分别处理，仍受重叠规则限制。五年内找不到下一个有效点时拒绝保存。
+- 预览最多返回 3 个计划点，每项同时给 `utc` 和带偏移的 `local`。创建或改时间规则、启用循环计划都从当前时刻严格向后计算；停用把 `next_run_at` 置空；只改名称、目标、验收或模板时保留已有下一次时间。重复 enable/disable 返回现状，不改版本或时间。
+
+### 触发事务、漏跑与重叠
+
+启动后立即扫一次，之后每 `AUTOMATION_SCAN_INTERVAL_SECONDS` 秒扫描启用且已到期的计划，按时间和 ID 排序并限制每批数量。每次扫描固定一个 UTC `now`；每个到期项重新加锁读取，再在一个短事务内完成：
+
+1. 以原 `next_run_at` 为本次 `scheduled_at`，检查唯一计划点是否已处理；
+2. 查最后一次**实际创建过 Task** 的触发记录，按重叠规则决定创建还是跳过；
+3. 创建时调用 `TaskService.create_in(db, draft)`，复用第 08 节校验，只写 `queued` Task，不自行提交；
+4. 写 `created` 或 `skipped` 记录，保存本次版本、目标、验收和模板快照；
+5. 一次性计划处理后停用，循环计划从扫描 `now` 严格向后推进；
+6. 提交成功后唤醒第 08 节调度器，唤醒丢失由周期扫描兜底。
+
+任一步失败全部回滚，不推进时间，下一轮重试原计划点；事务里不调用 CLI 或模型。停机错过多次时只处理最早的一个未处理计划点，不逐日补跑；新下一次时间仍从扫描 `now` 计算。
+
+重叠判断始终看最后一次实际创建的 Task：`queued`/`running`（含停止中）跳过；`interrupted` 且未核查解除跳过；已核查解除或 `succeeded`/`failed`/`cancelled` 可新建。跳过记录通过 `blocking_run_id` 指向造成阻塞的 created 记录；**核查解除必须提交该 created 记录 ID**，不能拿 skipped 记录本身。解除只写处理人、时间和说明，不改旧 Task、不补跑 skipped、不改 `next_run_at`；重复请求不覆盖第一次结果。普通 `running`/`stopping` 只能走第 08 节 Task 停止流程。
+
+### 接口
+
+沿用统一信封和相对 `/api`。
+
+| 方法与路径 | 作用 |
+| --- | --- |
+| `POST /api/v1/automations` | 创建，默认启用，返回配置 |
+| `GET /api/v1/automations` | 配置列表 |
+| `GET /api/v1/automations/{id}` | 配置、最多 3 次预览、最近触发记录 |
+| `PUT /api/v1/automations/{id}` | 完整编辑名称、目标、验收、模板或时间规则 |
+| `POST /api/v1/automations/{id}/enable` / `disable` | 启停；重复操作返回现状 |
+| `POST /api/v1/automations/preview` | 仅校验并预览，不保存 |
+| `GET /api/v1/automations/{id}/runs?cursor=&limit=` | 触发历史，默认 20、最多 100，游标绑定计划 |
+| `POST /api/v1/automations/{id}/runs/{run_id}/resolve-overlap` | 核查特定中断记录后解除阻塞，`run_id` 必须是 created 记录 ID |
+
+创建和完整编辑接收 `name`、`goal`、`acceptance_criteria`、`input_template_id`、`type`、`timezone`，以及 `once` 的 `run_at` 或 `recurring` 的 `cron`。`enabled`、`next_run_at`、状态、Task ID、程序、路径、凭据等都不从请求接收。计划/记录越权或不存在返回 `404`；时间、Cron、游标、解除参数错误返回 `422`；一次性计划已过期或已处理、普通运行试图解除、旧 Task 非 `interrupted` 返回 `409`。关联 Task 不存在时历史只显示未知，不伪造状态。
+
+### 配置与验证
+
+新增环境变量：`AUTOMATION_SCAN_INTERVAL_SECONDS`（默认 `30`）、`AUTOMATION_SCAN_BATCH`（默认 `20`）、`AUTOMATION_MAX_REVIEW_NOTE_CHARS`（默认 `2000`）。Compose 显式传入这三个变量；名称、目标、验收和模板上限复用第 08 节任务配置。
+
+前端自动化页提供列表、创建/编辑、保存前预览、启停、触发历史分页、打开关联 Task 和中断核查；页面用 5 秒轮询读取服务端状态，隐藏、切换视图或卸载时停止，请求失败保留上次内容。编辑和停用时明确提示已创建 Task 不会取消或修改；核查解除要求勾选确认并填写 1～2000 字说明，文案明确这是人工责任确认而非系统自动证明。
+
+`TaskService.create` 已拆为纯校验 + `create_in(db, draft)`：HTTP 创建仍自行开事务并提交，Automation 则在自己的事务内调用 `create_in`，两者复用同一套任务校验与 `create_task` 写入。
+
+本次全量回归：后端 `117 passed, 4 skipped`（跳过的是需要 Docker Engine 与 Mock 镜像的容器契约测试），前端 `npm run build` 通过、`npm test` `39 passed`。新增测试覆盖时间偏移、夏令时跳过与回拨、日期/星期 OR、五年无结果、接口与身份范围、版本递增、预览不递增、编辑启停不跳过到期点、同事务创建与回滚、重复扫描、漏跑补一次、重叠跳过、中断核查幂等、错误游标和模板失效。**未执行**：真实等待到点的浏览器演示、真实企业数据源、多实例、真实通知和真实 Claude Code。
+
 ## 约定与限制
 
 - 业务接口统一返回 `code`、`message`、`data` 和 `request_id`；`request_id` 由服务端生成，同时写入 `X-Request-ID` 响应头和 JSON 结构化日志。客户端传入的同名请求头不会被信任。
 - 日志只输出到标准输出，包含 `timestamp`、`level`、`service`、`method`、`path`、`status_code`、`duration_ms` 和 `request_id`；Runtime 日志增加 `run_id`、`cli_id`、`error_category` 与 `resource_id`。不记录数据库密码、令牌、请求正文、原始 CLI 事件或异常堆栈。
 - 迁移与应用启动分离，不在应用启动时自动建表；就绪接口也不代表迁移已完成。
-- 工作台的资料上传、Agent 选择，以及管理页面中的用户、Agent、模型、用量仍为占位入口，标注“后续实现/尚未实现”。任务与工作成果已有真实数据与页面。
+- 工作台的资料上传、Agent 选择，以及管理页面中的用户、Agent、模型、用量仍为占位入口，标注“后续实现/尚未实现”。任务、工作成果与自动化已有真实数据与页面。
 - Runtime 仅在本机进程内管理运行句柄，重启后不恢复旧 CLI 进程；local 继承宿主机权限、不提供隔离，docker 容器也不是强隔离边界。
 - 用户目标默认通过标准输入传给 CLI，避免出现在进程列表和日志；若后续适配器必须使用命令行参数，应单独记录进程列表与日志泄露风险。
-- 当前不引入 ClickHouse、Redis、消息队列、向量数据库或 Agent 编排框架，也不实现 HTTP 运行接口和模型 API 调用；这些留给后续课程。任务队列与后台调度仅在本进程内实现（第 08 节）。
+- 当前不引入 ClickHouse、Redis、消息队列、向量数据库或 Agent 编排框架，也不实现 HTTP 运行接口和模型 API 调用；这些留给后续课程。任务队列与后台调度仅在本进程内实现（第 08 节），Automation 扫描器同样只在本进程内运行（第 09 节）。
 - 架构图里出现的 Codex 只是扩展位，没有注册占位插件；本版只有 `mock` 与 `claude` 两个显式登记的适配器。
