@@ -365,8 +365,14 @@ class RuntimeManager:
         )
         if not check.ok:
             raise PluginUnavailable(f"{request.environment}: {check.detail}")
-        if request.adapter == "claude" and shutil.which(self.config.claude_program) is None:
-            raise PluginUnavailable("configured Claude CLI program is not installed")
+        cli_key = request.cli_key or request.adapter
+        if cli_key in {"claude", "kimi", "zcode", "qwen", "qoder"}:
+            from app.models.presets import cli_seed
+
+            seed = cli_seed(cli_key)
+            program = seed.program if seed else ""
+            if not program or shutil.which(program) is None:
+                raise PluginUnavailable("configured CLI program is not installed")
 
     async def _claim_consumer(self, handle: RunHandle) -> None:
         self._assert_owned(handle)

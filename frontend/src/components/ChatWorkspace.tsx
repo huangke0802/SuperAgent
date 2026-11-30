@@ -21,6 +21,7 @@ import {
   requestStop,
   sendMessage,
 } from '../api/chat'
+import { listSelections, setSelection, type Model, type Selection } from '../api/models'
 import { ServiceStatus } from './ServiceStatus'
 
 type Notice = { tone: 'error' | 'info'; text: string }
@@ -98,6 +99,21 @@ function formatTime(iso: string | null): string {
   const date = new Date(iso)
   if (Number.isNaN(date.getTime())) return ''
   return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+}
+
+function selectionKey(selection: Selection): string {
+  return `${selection.cli_key}::${selection.binding_id}`
+}
+
+function modelRef(model: Model): string {
+  return model.call_id || model.call_name
+}
+
+function selectionRef(selection: Selection): string {
+  if (selection.model_ref) return selection.model_ref
+  if (selection.default_model_id) return selection.default_model_id
+  const first = selection.models.find((model) => model.available) ?? selection.models[0]
+  return first ? modelRef(first) : ''
 }
 
 function sessionLabel(session: ChatSession): string {
@@ -181,6 +197,11 @@ export function ChatWorkspace({
   const [renameDraft, setRenameDraft] = useState('')
   const [deleteTarget, setDeleteTarget] = useState<ChatSession | null>(null)
   const [busySessionId, setBusySessionId] = useState<string | null>(null)
+  const [selections, setSelections] = useState<Selection[]>([])
+  const [activeSelectionKey, setActiveSelectionKey] = useState<string | null>(null)
+  const [modelMenuOpen, setModelMenuOpen] = useState(false)
+  const [modelSearch, setModelSearch] = useState('')
+  const [modelSwitching, setModelSwitching] = useState(false)
 
   const streamRef = useRef<AbortController | null>(null)
   const pendingKey = useRef(0)
@@ -191,6 +212,7 @@ export function ChatWorkspace({
   // cannot pull them away from it.
   const viewRequest = useRef(0)
   const mounted = useRef(true)
+  const modelSearchRef = useRef<HTMLInputElement | null>(null)
 
   /** Unsubscribe only: the server keeps running the turn. */
   const stopStream = useCallback(() => {
@@ -252,6 +274,48 @@ export function ChatWorkspace({
       streamRef.current?.abort()
     }
   }, [loadHistory])
+
+  // The composer chip comes from resolved selections. Discovery failures stay
+  // silent (401 is signalled by the API layer): chatting still works.
+  useEffect(() => {
+    const controller = new AbortController()
+    let alive = true
+    void (async () => {
+      try {
+        const loaded = await listSelections(controller.signal)
+        if (!alive) return
+        setSelections(loaded)
+        setActiveSelectionKey((previous) => {
+          if (previous && loaded.some((item) => selectionKey(item) === previous)) return previous
+          return loaded.length ? selectionKey(loaded[0]!) : null
+        })
+      } catch {
+        // No selections means no chip; the backend error is already reported.
+      }
+    })()
+    return () => {
+      alive = false
+      controller.abort()
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!modelMenuOpen) return
+    modelSearchRef.current?.focus()
+    const onPointerDown = (event: MouseEvent) => {
+      if (event.target instanceof Element && event.target.closest('[data-model-picker]')) return
+      setModelMenuOpen(false)
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setModelMenuOpen(false)
+    }
+    document.addEventListener('mousedown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [modelMenuOpen])
 
   const reset = useCallback(() => {
     viewRequest.current += 1
@@ -600,6 +664,8 @@ export function ChatWorkspace({
   }, [rows, sessionId])
 
   const onKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+    // An open model menu owns the keyboard until it closes.
+    if (modelMenuOpen) return
     // Enter sends; Shift+Enter is a new line; an input method's Enter confirms candidates.
     if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
       event.preventDefault()
@@ -608,6 +674,62 @@ export function ChatWorkspace({
   }
 
   const reload = () => sessionId && void loadHistory(sessionId)
+
+  const chooseModel = useCallback(
+    async (selection: Selection, model: Model) => {
+      if (modelSwitching) return
+      const ref = modelRef(model)
+      const key = selectionKey(selection)
+      if (key === activeSelectionKey && ref === selectionRef(selection)) {
+        setModelMenuOpen(false)
+        return
+      }
+      setModelSwitching(true)
+      try {
+        let targetSessionId = sessionId
+        if (!targetSessionId) {
+          targetSessionId = (await createSession()).session_id
+          setSessionId(targetSessionId)
+        }
+        const updated = await setSelection({
+          cli_key: selection.cli_key,
+          binding_id: selection.binding_id,
+          model_ref: ref,
+          session_id: targetSessionId,
+        })
+        const savedRef = updated?.model_ref || ref
+        setSelections((previous) =>
+          previous.map((item) =>
+            selectionKey(item) === key ? { ...item, model_ref: savedRef } : item,
+          ),
+        )
+        setActiveSelectionKey(key)
+        setModelMenuOpen(false)
+      } catch (error) {
+        // Only the backend message is shown; no request payload is echoed.
+        setNotice({
+          tone: 'error',
+          text: error instanceof Error ? error.message : '切换模型失败',
+        })
+      } finally {
+        setModelSwitching(false)
+      }
+    },
+    [activeSelectionKey, modelSwitching, sessionId],
+  )
+
+  const activeSelection =
+    selections.find((item) => selectionKey(item) === activeSelectionKey) ?? selections[0] ?? null
+  const currentRef = activeSelection ? selectionRef(activeSelection) : ''
+  const query = modelSearch.trim().toLowerCase()
+  const visibleGroups = selections
+    .map((selection) => ({
+      selection,
+      models: selection.models.filter((model) =>
+        `${model.call_name} ${model.call_id} ${model.display_name}`.toLowerCase().includes(query),
+      ),
+    }))
+    .filter((group) => group.models.length > 0)
 
   const openTrace = useCallback(
     (runId: string) => {
@@ -914,6 +1036,7 @@ export function ChatWorkspace({
           className="composer"
           onSubmit={(event) => {
             event.preventDefault()
+            if (modelMenuOpen) return
             if (generating) void stop()
             else void send()
           }}
@@ -952,6 +1075,88 @@ export function ChatWorkspace({
                 >
                   转为任务
                 </button>
+              )}
+              {activeSelection && (
+                <div className="composer__model-picker" data-model-picker>
+                  <button
+                    className="cv-button cv-button--sm cv-button--ghost"
+                    type="button"
+                    aria-label="选择模型"
+                    aria-haspopup="listbox"
+                    aria-expanded={modelMenuOpen}
+                    title={`${activeSelection.cli_label} · ${activeSelection.provider_name}`}
+                    onClick={() => {
+                      setModelMenuOpen((open) => !open)
+                      setModelSearch('')
+                    }}
+                  >
+                    <span className="composer__model-icon" aria-hidden="true">◇</span>
+                    <span className="cv-mono composer__model-id">{currentRef}</span>
+                    <span aria-hidden="true">▾</span>
+                  </button>
+                  {modelMenuOpen && (
+                    <div
+                      className="cv-menu cv-scrollbar-thin composer__model-menu"
+                      role="listbox"
+                      aria-label="选择模型"
+                    >
+                      <div className="composer__model-search">
+                        <input
+                          ref={modelSearchRef}
+                          className="cv-input"
+                          type="search"
+                          value={modelSearch}
+                          placeholder="搜索模型..."
+                          aria-label="搜索模型"
+                          onChange={(event) => setModelSearch(event.target.value)}
+                          onKeyDown={(event) => {
+                            if (event.key === 'Enter') event.preventDefault()
+                          }}
+                        />
+                      </div>
+                      <div className="composer__model-options">
+                        {visibleGroups.length === 0 ? (
+                          <span className="composer__model-empty">没有匹配的模型</span>
+                        ) : (
+                          visibleGroups.map(({ selection, models }) => (
+                            <div className="composer__model-group" key={selectionKey(selection)}>
+                              <div className="composer__model-group-label">
+                                {selection.cli_label} · {selection.provider_name}
+                              </div>
+                              {models.map((model) => {
+                                const ref = modelRef(model)
+                                const selected =
+                                  selectionKey(selection) === selectionKey(activeSelection) &&
+                                  ref === currentRef
+                                return (
+                                  <button
+                                    key={ref || model.call_name}
+                                    className={`cv-menu-item ${selected ? 'cv-menu-item--selected' : ''}`}
+                                    type="button"
+                                    role="option"
+                                    aria-selected={selected}
+                                    disabled={modelSwitching}
+                                    onClick={() => void chooseModel(selection, model)}
+                                  >
+                                    <span className="cv-mono">{ref}</span>
+                                    <span className="composer__model-meta">
+                                      {model.display_name && <span>{model.display_name}</span>}
+                                      {model.capabilities.includes('reasoning') && <span>推理</span>}
+                                      {model.context_size != null && (
+                                        <span>{model.context_size} 上下文</span>
+                                      )}
+                                      {selected && <span aria-hidden="true">✓</span>}
+                                    </span>
+                                  </button>
+                                )
+                              })}
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
               )}
               {generating ? (
                 <button

@@ -22,7 +22,7 @@ from ..chat.storage import safe_category, safe_message
 from ..chat.usage import aggregate_usage
 from ..db import session as db_session
 from ..db.models import utc_now
-from ..models.runtime_env import active_env_for_identity
+from ..models.runtime_env import resolve_runtime_selection
 from ..runtime.contracts import EventType, RunEvent, RunRequest, RunResult, Usage
 from ..runtime.errors import CapabilityUnsupported, PluginUnavailable, RuntimeValidationError
 from ..runtime.manager import RunHandle, RuntimeManager
@@ -356,22 +356,31 @@ class Worker:
         identity_id = await asyncio.to_thread(self._task_identity, active.task_id)
         context_token = current_identity.set(identity_id) if identity_id else None
         try:
-            if identity_id:
-                extra_env, source_model_id, allowed_model_ids = await asyncio.to_thread(
-                    active_env_for_identity, identity_id
+            selection = (
+                await asyncio.to_thread(
+                    resolve_runtime_selection,
+                    identity_id,
+                    workspace=active.workspace,
                 )
-            else:
-                extra_env, source_model_id, allowed_model_ids = {}, None, []
+                if identity_id
+                else None
+            )
+            bound = selection is not None and selection.cli_key != "local"
             request = RunRequest(
                 goal=goal,
                 workspace=active.workspace,
-                adapter=self.cfg.adapter,
+                adapter=selection.adapter if bound else self.cfg.adapter,
                 environment=self.cfg.environment,
                 timeout_seconds=self.cfg.timeout_seconds,
-                model_id=source_model_id or self.cfg.model_id,
+                model_id=(selection.model_id if bound else None) or self.cfg.model_id,
                 request_id=active.task_id,
-                extra_env=extra_env,
-                allowed_model_ids=allowed_model_ids or None,
+                extra_env=selection.extra_env if bound else {},
+                allowed_model_ids=(
+                    list(selection.allowed_model_ids) if bound and selection.allowed_model_ids else None
+                ),
+                cli_key=selection.cli_key if bound else "local",
+                config_home=selection.config_home if bound else None,
+                provider_env_ref=selection.provider_env_ref if bound else None,
             )
         finally:
             if context_token is not None:

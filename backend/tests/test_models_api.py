@@ -1,21 +1,30 @@
 from __future__ import annotations
 
+import stat
+import subprocess
 from typing import Any, Generator
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, event, select
+from sqlalchemy import create_engine, event, select, text
 from sqlalchemy.orm import sessionmaker
 
-from app.auth.security import hash_password
 from app.core.config import settings
 from app.db import session as db_session
 from app.db.base import Base
-from app.db.models import ModelCatalog, ModelSource, User
+from app.db.models import (
+    ChatSession,
+    CliProviderBinding,
+    ModelProvider,
+    ProviderModel,
+    User,
+    utc_now,
+)
 from app.main import create_app
 from app.models import client as model_client
-from app.models.runtime_env import active_env_for_identity
+from app.models.runtime_env import resolve_runtime_selection
+from app.models.presets import TIANYI_MODELS
 
 MODELS = "/api/v1/models"
 AUTH = "/api/v1/auth"
@@ -29,6 +38,7 @@ DEFAULT_MODELS = {
         {"id": "a-model", "owned_by": "provider-a", "supports_reasoning": True},
     ]
 }
+CLI_KEYS = ["claude", "kimi", "local", "qoder", "qwen", "zcode"]
 
 
 class Upstream:
@@ -82,33 +92,28 @@ def models_env(monkeypatch, tmp_path) -> Generator[tuple[TestClient, Upstream, A
     engine.dispose()
 
 
-def register(client: TestClient, slug: str) -> dict[str, Any]:
-    response = client.post(
+def onboard(client: TestClient, slug: str) -> dict[str, Any]:
+    created = client.post(
         f"{AUTH}/register",
         json={"organization_name": f"{slug} org", "organization_slug": slug},
         headers=CSRF_HEADERS,
     )
-    assert response.status_code == 200, response.text
-    return response.json()["data"]
-
-
-def onboard(client: TestClient, slug: str) -> dict[str, Any]:
-    created = register(client, slug)
-    response = client.post(
+    assert created.status_code == 200, created.text
+    login = client.post(
         f"{AUTH}/login",
         json={
             "organization_slug": slug,
             "username": slug,
-            "password": created["temporary_password"],
+            "password": created.json()["data"]["temporary_password"],
         },
         headers=CSRF_HEADERS,
     )
-    assert response.status_code == 200, response.text
+    assert login.status_code == 200, login.text
     password = "new-password-123"
     changed = client.post(
         f"{AUTH}/change-password",
         json={
-            "current_password": created["temporary_password"],
+            "current_password": created.json()["data"]["temporary_password"],
             "new_password": password,
             "confirm_password": password,
         },
@@ -118,189 +123,656 @@ def onboard(client: TestClient, slug: str) -> dict[str, Any]:
     return changed.json()["data"]
 
 
-def create_source(
+def make_provider(
     client: TestClient,
     *,
-    preset: str = "glm",
-    name: str = "Prod GLM",
-    api_key: str = API_KEY,
-    enabled: bool = False,
-    models_url: str | None = None,
+    name: str = "Prod Provider",
+    base_url: str = "https://models.example.com",
+    models_url: str = "https://models.example.com/v1/models",
+    protocol: str = "anthropic",
+    kind: str = "official",
+    vendor: str = "vendor-a",
+    model_source: str = "auto",
 ) -> Any:
-    payload: dict[str, Any] = {
-        "preset": preset,
-        "name": name,
-        "api_key": api_key,
-        "enabled": enabled,
-    }
-    if models_url is not None:
-        payload["models_url"] = models_url
-    return client.post(f"{MODELS}/sources", json=payload, headers=CSRF_HEADERS)
-
-
-def test_presets_contract(models_env) -> None:
-    client, _, _ = models_env
-    onboard(client, "model-org")
-    response = client.get(f"{MODELS}/presets")
-    assert response.status_code == 200, response.text
-    presets = response.json()["data"]["presets"]
-    assert [item["key"] for item in presets] == [
-        "glm",
-        "kimi",
-        "qwen",
-        "qoder",
-        "tianyi",
-    ]
-    by_key = {item["key"]: item for item in presets}
-    assert by_key["glm"] == {
-        "key": "glm",
-        "label": "GLM (智谱)",
-        "cli_program": "claude",
-        "models_url": "https://open.bigmodel.cn/api/paas/v4/models",
-        "base_url": "https://open.bigmodel.cn/api/anthropic",
-        "env_template": {
-            "ANTHROPIC_AUTH_TOKEN": "{api_key}",
-            "ANTHROPIC_BASE_URL": "{base_url}",
+    return client.post(
+        f"{MODELS}/providers",
+        json={
+            "name": name,
+            "kind": kind,
+            "vendor": vendor,
+            "protocol": protocol,
+            "base_url": base_url,
+            "models_url": models_url,
+            "api_key": API_KEY,
+            "model_source": model_source,
         },
-        "supports_runtime": True,
-    }
-    assert by_key["qoder"]["cli_program"] == "qoder"
-    assert by_key["qoder"]["models_url"] == ""
-    assert by_key["qoder"]["env_template"] == {}
-    assert by_key["qoder"]["supports_runtime"] is False
-    assert by_key["tianyi"]["models_url"] == "https://ai.ctaigw.cn/coding/v1/models"
+        headers=CSRF_HEADERS,
+    )
 
 
-def test_create_mask_edit_refresh_delete(models_env) -> None:
+def make_binding(client: TestClient, provider_id: str, cli_key: str = "claude") -> Any:
+    return client.post(
+        f"{MODELS}/bindings",
+        json={"cli_key": cli_key, "provider_id": provider_id, "priority": 5},
+        headers=CSRF_HEADERS,
+    )
+
+
+def test_cli_engines_list_and_check(models_env, monkeypatch) -> None:
+    client, _, session_factory = models_env
+    onboard(client, "cli-org")
+
+    response = client.get(f"{MODELS}/cli-engines")
+    assert response.status_code == 200, response.text
+    engines = response.json()["data"]["engines"]
+    assert [item["key"] for item in engines] == CLI_KEYS
+    assert all("tianyi" not in item["key"] and "天翼" not in item["label"] for item in engines)
+    by_key = {item["key"]: item for item in engines}
+    assert by_key["claude"]["program"] == "claude"
+    assert "@anthropic-ai/claude-code@latest" in by_key["claude"]["install_command"]
+    assert by_key["claude"]["config_home_env"] == "CLAUDE_CONFIG_DIR"
+    assert by_key["kimi"]["config_home_env"] == "KIMI_CODE_HOME"
+    assert by_key["zcode"]["program"] == "zcode"
+    assert by_key["qwen"]["program"] == "qwen"
+    assert by_key["qoder"]["program"] == "qodercn"
+    assert by_key["local"]["installed"] is False
+    assert by_key["claude"]["supports_resume"] is True
+    assert by_key["zcode"]["supports_resume"] is False
+
+    with session_factory() as db:
+        assert len(db.scalars(select(ProviderModel)).all()) == 0  # no accidental seed models
+
+    calls: list[list[str]] = []
+
+    def fake_run(args, **kwargs):  # noqa: ANN001, ARG001
+        calls.append(args)
+        return subprocess.CompletedProcess(args, 0, stdout="claude 2.1.69 (Claude Code)\n", stderr="")
+
+    monkeypatch.setattr("app.models.service.subprocess.run", fake_run)
+    checked = client.post(f"{MODELS}/cli-engines/claude/check", headers=CSRF_HEADERS)
+    assert checked.status_code == 200, checked.text
+    engine = checked.json()["data"]["engine"]
+    assert engine["installed"] is True
+    assert engine["version"] == "claude 2.1.69 (Claude Code)"
+    assert calls == [["claude", "--version"]]
+
+    def missing(args, **kwargs):  # noqa: ANN001, ARG001
+        raise FileNotFoundError(args[0])
+
+    monkeypatch.setattr("app.models.service.subprocess.run", missing)
+    missing_response = client.post(f"{MODELS}/cli-engines/zcode/check", headers=CSRF_HEADERS)
+    assert missing_response.status_code == 200, missing_response.text
+    assert missing_response.json()["data"]["engine"]["installed"] is False
+    assert client.post(
+        f"{MODELS}/cli-engines/tianyi/check", headers=CSRF_HEADERS
+    ).status_code == 422
+
+
+def test_provider_crud_masking_refresh_and_cascade(models_env) -> None:
     client, upstream, session_factory = models_env
-    onboard(client, "model-org")
+    onboard(client, "provider-org")
 
-    response = create_source(client, enabled=True)
+    response = make_provider(client)
     assert response.status_code == 200, response.text
     body = response.json()["data"]
-    source = body["source"]
-    source_id = source["id"]
-    assert source["api_key_masked"] == MASKED_KEY
-    assert source["api_key_configured"] is True
-    assert source["status"] == "ready"
-    assert source["model_count"] == 2
-    assert source["last_fetched_at"] is not None
-    assert [item["id"] for item in body["models"]] == ["a-model", "b-model"]
+    provider = body["provider"]
+    provider_id = provider["id"]
+    assert provider["api_key_masked"] == MASKED_KEY
+    assert provider["api_key_configured"] is True
+    assert provider["status"] == "ready"
+    assert provider["model_count"] == 2
+    assert [item["call_name"] for item in body["models"]] == ["a-model", "b-model"]
+    assert body["models"][1]["call_id"] == "b-model"
+    assert body["models"][0]["capabilities"] == ["reasoning"]
     assert API_KEY not in response.text
     assert upstream.requests[0].headers["Authorization"] == f"Bearer {API_KEY}"
 
     with session_factory() as db:
-        encrypted = db.scalar(select(ModelSource.api_key_encrypted))
+        encrypted = db.scalar(select(ModelProvider.api_key_cipher))
     assert encrypted and encrypted != API_KEY
     assert encrypted not in response.text
 
-    listed = client.get(f"{MODELS}/sources").json()["data"]["sources"]
-    assert [item["id"] for item in listed] == [source_id]
+    listed = client.get(f"{MODELS}/providers").json()["data"]["providers"]
+    assert [item["id"] for item in listed] == [provider_id]
     assert listed[0]["api_key_masked"] == MASKED_KEY
 
     patch = client.patch(
-        f"{MODELS}/sources/{source_id}",
-        json={"api_key": "", "enabled": True, "selected_model_id": "b-model"},
+        f"{MODELS}/providers/{provider_id}",
+        json={"api_key": "", "name": "Renamed"},
         headers=CSRF_HEADERS,
     )
     assert patch.status_code == 200, patch.text
-    updated = patch.json()["data"]["source"]
-    assert updated["api_key_masked"] == MASKED_KEY
-    assert updated["selected_model_id"] == "b-model"
+    patched = patch.json()["data"]["provider"]
+    assert patched["api_key_masked"] == MASKED_KEY
+    assert patched["name"] == "Renamed"
     assert API_KEY not in patch.text
 
-    identity = client.get(f"{AUTH}/me").json()["data"]["identity_id"]
-    env, model_id, model_ids = active_env_for_identity(identity)
-    assert model_id == "b-model"
-    assert model_ids == ["a-model", "b-model"]
-    assert env["ANTHROPIC_AUTH_TOKEN"] == API_KEY
-    assert env["ANTHROPIC_BASE_URL"] == "https://open.bigmodel.cn/api/anthropic"
-    assert env["ANTHROPIC_MODEL"] == "b-model"
+    with session_factory() as db:
+        identity_id = db.scalar(
+            select(ModelProvider.identity_id).where(ModelProvider.id == provider_id)
+        )
+    with session_factory() as db, db.begin():
+        db.add(
+            ChatSession(
+                id="session-1",
+                identity_id=identity_id,
+                agent_id="agent",
+                title="t",
+                workspace_ref="chat/session-1",
+                status="idle",
+                created_at=utc_now(),
+                updated_at=utc_now(),
+            )
+        )
+    binding = make_binding(client, provider_id).json()["data"]["binding"]
+    with session_factory() as db, db.begin():
+        session = db.get(ChatSession, "session-1")
+        session.binding_id = binding["id"]
+    model_id = body["models"][0]["id"]
+    client.patch(
+        f"{MODELS}/bindings/{binding['id']}",
+        json={"default_model_id": model_id},
+        headers=CSRF_HEADERS,
+    )
 
     upstream.status = 401
     refreshed = client.post(
-        f"{MODELS}/sources/{source_id}/refresh",
-        headers=CSRF_HEADERS,
-        json=None,
+        f"{MODELS}/providers/{provider_id}/refresh", headers=CSRF_HEADERS, json=None
     )
     assert refreshed.status_code == 200, refreshed.text
     failed = refreshed.json()["data"]
     assert failed["models"] == []
-    assert failed["source"]["status"] == "error"
-    assert failed["source"]["last_error"] == "模型列表获取失败，请检查地址与 API Key"
-    assert failed["source"]["selected_model_id"] is None
+    assert failed["provider"]["status"] == "error"
+    assert failed["provider"]["last_error"] == "模型列表获取失败，请检查地址与 API Key"
     assert UPSTREAM_SECRET not in refreshed.text
     assert API_KEY not in refreshed.text
+    binding_after = client.get(f"{MODELS}/bindings").json()["data"]["bindings"][0]
+    assert binding_after["default_model_id"] is None
 
     deleted = client.request(
-        "DELETE", f"{MODELS}/sources/{source_id}", headers=CSRF_HEADERS
+        "DELETE", f"{MODELS}/providers/{provider_id}", headers=CSRF_HEADERS
     )
     assert deleted.status_code == 200, deleted.text
     assert deleted.json()["data"] == {}
-    assert client.get(f"{MODELS}/sources/{source_id}/models").status_code == 404
+    assert client.get(f"{MODELS}/providers/{provider_id}/models").status_code == 404
     with session_factory() as db:
-        assert db.scalar(select(ModelSource).where(ModelSource.id == source_id)) is None
-        assert db.scalar(select(ModelCatalog).where(ModelCatalog.source_id == source_id)) is None
+        assert db.scalar(select(ModelProvider).where(ModelProvider.id == provider_id)) is None
+        assert db.scalar(select(ProviderModel).where(ProviderModel.provider_id == provider_id)) is None
+        assert db.scalar(select(CliProviderBinding).where(CliProviderBinding.provider_id == provider_id)) is None
+        assert db.get(ChatSession, "session-1").binding_id is None
 
 
-def test_create_failure_saves_source_without_echoing_upstream(models_env, caplog) -> None:
-    client, upstream, _ = models_env
-    onboard(client, "model-org")
-    upstream.status = 401
-    with caplog.at_level("WARNING"):
-        response = create_source(client, name="Bad GLM")
+def test_tianyi_relay_uses_static_seven_models(models_env) -> None:
+    client, upstream, session_factory = models_env
+    onboard(client, "relay-org")
+
+    response = make_provider(
+        client,
+        name="天翼 Token Plan",
+        kind="relay",
+        vendor="ctyun",
+        base_url="https://ai.ctaigw.cn/coding",
+        models_url="https://ai.ctaigw.cn/coding/v1/models",
+        protocol="anthropic",
+        model_source="static",
+    )
     assert response.status_code == 200, response.text
     data = response.json()["data"]
-    assert data["models"] == []
-    assert data["source"]["last_error"] == "模型列表获取失败，请检查地址与 API Key"
-    assert UPSTREAM_SECRET not in response.text
-    assert UPSTREAM_SECRET not in caplog.text
-    assert API_KEY not in response.text
-    assert len(client.get(f"{MODELS}/sources").json()["data"]["sources"]) == 1
+    assert data["provider"]["kind"] == "relay"
+    assert data["provider"]["model_source"] == "static"
+    assert data["provider"]["status"] == "ready"
+    assert {item["call_name"] for item in data["models"]} == set(TIANYI_MODELS)
+    assert len(data["models"]) == 7
+    assert all(item["call_id"] == "" for item in data["models"])
+    assert upstream.requests == []  # static list: never discover from /models
+
+    with session_factory() as db:
+        assert db.scalar(select(ModelProvider).where(ModelProvider.name == "天翼 Token Plan")).vendor == "ctyun"
+
+    refreshed = client.post(
+        f"{MODELS}/providers/{data['provider']['id']}/refresh", headers=CSRF_HEADERS, json=None
+    )
+    assert refreshed.status_code == 200, refreshed.text
+    assert {item["call_name"] for item in refreshed.json()["data"]["models"]} == set(TIANYI_MODELS)
+    assert upstream.requests == []
+    assert API_KEY not in refreshed.text
+
+    openai_provider = make_provider(
+        client,
+        name="天翼 OpenAI",
+        kind="relay",
+        vendor="ctyun",
+        base_url="https://ai.ctaigw.cn/coding/v1",
+        protocol="openai",
+        models_url="https://ai.ctaigw.cn/coding/v1/models",
+        model_source="static",
+    )
+    assert openai_provider.status_code == 200, openai_provider.text
+    assert len(openai_provider.json()["data"]["models"]) == 7
 
 
-def test_selected_model_must_exist_in_catalog(models_env) -> None:
-    client, _, _ = models_env
-    onboard(client, "model-org")
-    source_id = create_source(client).json()["data"]["source"]["id"]
-    response = client.patch(
-        f"{MODELS}/sources/{source_id}",
-        json={"selected_model_id": "not-in-catalog"},
+def test_bindings_selections_and_session_selection(models_env, tmp_path) -> None:
+    client, _, session_factory = models_env
+    onboard(client, "binding-org")
+    provider = make_provider(client).json()["data"]
+    provider_id = provider["provider"]["id"]
+    bind = make_binding(client, provider_id, cli_key="claude")
+    assert bind.status_code == 200, bind.text
+    binding = bind.json()["data"]["binding"]
+    assert binding["provider_name"] == "Prod Provider"
+    assert binding["priority"] == 5
+    assert binding["enabled"] is True
+    assert len(binding["models"]) == 2
+
+    listed = client.get(f"{MODELS}/bindings").json()["data"]["bindings"]
+    assert [item["id"] for item in listed] == [binding["id"]]
+
+    selections = client.get(f"{MODELS}/selections").json()["data"]["selections"]
+    assert len(selections) == 1
+    assert selections[0]["cli_key"] == "claude"
+    assert selections[0]["cli_label"] == "Claude Code"
+    assert selections[0]["binding_id"] == binding["id"]
+    assert len(selections[0]["models"]) == 2
+
+    model_id = provider["models"][1]["id"]
+    assert client.patch(
+        f"{MODELS}/bindings/{binding['id']}",
+        json={"default_model_id": model_id, "enabled": True},
+        headers=CSRF_HEADERS,
+    ).status_code == 200
+    assert client.patch(
+        f"{MODELS}/bindings/{binding['id']}",
+        json={"default_model_id": "not-a-model"},
+        headers=CSRF_HEADERS,
+    ).status_code == 422
+
+    with session_factory() as db:
+        identity_id = db.scalar(
+            select(ModelProvider.identity_id).where(ModelProvider.id == provider_id)
+        )
+    with session_factory() as db, db.begin():
+        db.add(
+            ChatSession(
+                id="selection-session",
+                identity_id=identity_id,
+                agent_id="agent",
+                title="t",
+                workspace_ref="chat/selection-session",
+                status="idle",
+                created_at=utc_now(),
+                updated_at=utc_now(),
+            )
+        )
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    chosen = client.post(
+        f"{MODELS}/selections",
+        json={
+            "cli_key": "claude",
+            "binding_id": binding["id"],
+            "model_ref": model_id,
+            "session_id": "selection-session",
+        },
         headers=CSRF_HEADERS,
     )
-    assert response.status_code == 422
-    assert response.json()["code"] == "VALIDATION_ERROR"
-    detail = client.get(f"{MODELS}/sources/{source_id}/models").json()["data"]
-    assert [item["id"] for item in detail["models"]] == ["a-model", "b-model"]
+    assert chosen.status_code == 200, chosen.text
+    assert chosen.json()["data"] == {
+        "cli_key": "claude",
+        "binding_id": binding["id"],
+        "model_ref": model_id,
+    }
+    with session_factory() as db:
+        session = db.get(ChatSession, "selection-session")
+        assert session.cli_key == "claude"
+        assert session.binding_id == binding["id"]
+        assert session.model_ref == model_id
+
+    selection = resolve_runtime_selection(
+        identity_id,
+        session_id="selection-session",
+        workspace=workspace,
+    )
+    assert selection.cli_key == "claude"
+    assert selection.model_id == "b-model"
+    assert selection.extra_env["SUPERAGENT_API_KEY"] == API_KEY
+    assert selection.extra_env["CLAUDE_CONFIG_DIR"] == str(workspace / ".cli-home" / "claude")
+    settings = workspace / ".cli-home" / "claude" / "settings.json"
+    assert settings.is_file()
+    # Claude has no api_key_env option: the file is 0600 and the key is also
+    # injected into the process through the Docker env-file.
+    assert API_KEY in settings.read_text(encoding="utf-8")
+    assert stat.S_IMODE(settings.stat().st_mode) == 0o600
+
+    assert client.delete(
+        f"{MODELS}/bindings/{binding['id']}", headers=CSRF_HEADERS
+    ).status_code == 200
+    assert client.get(f"{MODELS}/selections").json()["data"]["selections"] == []
+    assert client.post(
+        f"{MODELS}/selections",
+        json={"cli_key": "claude", "binding_id": binding["id"], "model_ref": model_id},
+        headers=CSRF_HEADERS,
+    ).status_code == 404
 
 
-def test_non_admin_write_is_forbidden(models_env) -> None:
+def test_selection_accepts_call_id_alias(models_env) -> None:
     client, _, session_factory = models_env
-    onboard(client, "model-org")
+    onboard(client, "call-id-org")
+    provider = make_provider(client, name="Call ID Provider").json()["data"]
+    provider_id = provider["provider"]["id"]
+
     with session_factory() as db, db.begin():
-        user = db.scalar(select(User).where(User.username == "model-org"))
+        row = db.scalar(
+            select(ProviderModel).where(
+                ProviderModel.provider_id == provider_id,
+                ProviderModel.call_name == "a-model",
+            )
+        )
+        assert row is not None
+        row.call_id = "call-a"  # distinct from both the internal id and call_name
+        model_id = row.id
+        identity_id = db.scalar(
+            select(ModelProvider.identity_id).where(ModelProvider.id == provider_id)
+        )
+        db.add(
+            ChatSession(
+                id="call-id-session",
+                identity_id=identity_id,
+                agent_id="agent",
+                title="t",
+                workspace_ref="chat/call-id-session",
+                status="idle",
+                created_at=utc_now(),
+                updated_at=utc_now(),
+            )
+        )
+
+    binding = make_binding(client, provider_id).json()["data"]["binding"]
+    response = client.post(
+        f"{MODELS}/selections",
+        json={
+            "cli_key": "claude",
+            "binding_id": binding["id"],
+            "model_ref": "call-a",
+            "session_id": "call-id-session",
+        },
+        headers=CSRF_HEADERS,
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["data"]["model_ref"] == model_id
+
+    with session_factory() as db:
+        # A session-scoped choice never changes the organization default.
+        assert db.get(CliProviderBinding, binding["id"]).default_model_id is None
+        session = db.get(ChatSession, "call-id-session")
+        assert session.cli_key == "claude"
+        assert session.binding_id == binding["id"]
+        assert session.model_ref == model_id
+
+
+def test_non_admin_can_select_model_for_own_session(models_env) -> None:
+    client, _, session_factory = models_env
+    slug = "member-select-org"
+    onboard(client, slug)
+    provider = make_provider(client).json()["data"]["provider"]
+    binding = make_binding(client, provider["id"]).json()["data"]["binding"]
+    refreshed = client.post(
+        f"{MODELS}/providers/{provider['id']}/refresh", headers=CSRF_HEADERS, json=None
+    )
+    assert refreshed.status_code == 200, refreshed.text
+    models = refreshed.json()["data"]["models"]
+    assert len(models) >= 2
+    default_id, chosen_id = models[0]["id"], models[1]["id"]
+    changed = client.patch(
+        f"{MODELS}/bindings/{binding['id']}",
+        json={"default_model_id": default_id},
+        headers=CSRF_HEADERS,
+    )
+    assert changed.status_code == 200, changed.text
+
+    with session_factory() as db, db.begin():
+        user = db.scalar(select(User).where(User.username == slug))
+        assert user is not None
+        identity_id = slug
+        user.is_admin = False
+        db.add(
+            ChatSession(
+                id="member-session",
+                identity_id=identity_id,
+                agent_id="agent",
+                title="t",
+                workspace_ref="chat/member-session",
+                status="idle",
+                created_at=utc_now(),
+                updated_at=utc_now(),
+            )
+        )
+
+    chosen = client.post(
+        f"{MODELS}/selections",
+        json={
+            "cli_key": "claude",
+            "binding_id": binding["id"],
+            "model_ref": chosen_id,
+            "session_id": "member-session",
+        },
+        headers=CSRF_HEADERS,
+    )
+    assert chosen.status_code == 200, chosen.text
+    assert chosen.json()["data"]["model_ref"] == chosen_id
+    with session_factory() as db:
+        binding_row = db.get(CliProviderBinding, binding["id"])
+        session = db.get(ChatSession, "member-session")
+        assert binding_row is not None and binding_row.default_model_id == default_id
+        assert session is not None and session.model_ref == chosen_id
+
+    onboard(client, "member-other-org")
+    denied = client.post(
+        f"{MODELS}/selections",
+        json={
+            "cli_key": "claude",
+            "binding_id": binding["id"],
+            "model_ref": chosen_id,
+            "session_id": "member-session",
+        },
+        headers=CSRF_HEADERS,
+    )
+    assert denied.status_code == 404, denied.text
+
+
+def test_non_admin_writes_are_forbidden(models_env) -> None:
+    client, _, session_factory = models_env
+    onboard(client, "non-admin-org")
+    with session_factory() as db, db.begin():
+        user = db.scalar(select(User).where(User.username == "non-admin-org"))
         assert user is not None
         user.is_admin = False
-    response = create_source(client)
-    assert response.status_code == 403
-    assert response.json()["code"] == "MODEL_ADMIN_REQUIRED"
-    assert client.get(f"{MODELS}/presets").status_code == 200
+
+    assert make_provider(client).status_code == 403
+    assert client.get(f"{MODELS}/providers").status_code == 200
+    assert client.get(f"{MODELS}/cli-engines").status_code == 200
+    assert client.post(
+        f"{MODELS}/cli-engines/claude/check", headers=CSRF_HEADERS
+    ).status_code == 403
+    assert client.post(
+        f"{MODELS}/bindings",
+        json={"cli_key": "claude", "provider_id": "p"},
+        headers=CSRF_HEADERS,
+    ).status_code == 403
+    assert client.post(
+        f"{MODELS}/selections",
+        json={"cli_key": "claude", "binding_id": "b", "model_ref": "m"},
+        headers=CSRF_HEADERS,
+    ).status_code == 403
 
 
-def test_cross_organization_sources_are_invisible(models_env) -> None:
+def test_cross_organization_resources_are_invisible(models_env) -> None:
     client, _, _ = models_env
-    first = onboard(client, "org-one")
-    source_id = create_source(client, name="Org One GLM").json()["data"]["source"]["id"]
-    assert first["is_admin"] is True
-
+    onboard(client, "org-one")
+    provider = make_provider(client).json()["data"]["provider"]
+    binding = make_binding(client, provider["id"]).json()["data"]["binding"]
     onboard(client, "org-two")
-    assert client.get(f"{MODELS}/sources").json()["data"]["sources"] == []
+
+    assert client.get(f"{MODELS}/providers").json()["data"]["providers"] == []
+    assert client.get(f"{MODELS}/bindings").json()["data"]["bindings"] == []
+    assert client.get(f"{MODELS}/selections").json()["data"]["selections"] == []
     for method, path, payload in (
-        ("GET", f"{MODELS}/sources/{source_id}/models", None),
-        ("PATCH", f"{MODELS}/sources/{source_id}", {"enabled": False}),
-        ("POST", f"{MODELS}/sources/{source_id}/refresh", None),
-        ("DELETE", f"{MODELS}/sources/{source_id}", None),
+        ("GET", f"{MODELS}/providers/{provider['id']}/models", None),
+        ("PATCH", f"{MODELS}/providers/{provider['id']}", {"name": "steal"}),
+        ("POST", f"{MODELS}/providers/{provider['id']}/refresh", None),
+        ("DELETE", f"{MODELS}/providers/{provider['id']}", None),
+        ("PATCH", f"{MODELS}/bindings/{binding['id']}", {"priority": 9}),
+        ("DELETE", f"{MODELS}/bindings/{binding['id']}", None),
+        (
+            "POST",
+            f"{MODELS}/selections",
+            {"cli_key": "claude", "binding_id": binding["id"], "model_ref": "a-model"},
+        ),
     ):
         response = client.request(method, path, json=payload, headers=CSRF_HEADERS)
-        assert response.status_code == 404, (method, response.text)
+        assert response.status_code == 404, (method, path, response.text)
         assert response.json()["code"] == "MODEL_NOT_FOUND"
+
+
+def test_unknown_cli_key_and_invalid_protocol(models_env) -> None:
+    client, _, _ = models_env
+    onboard(client, "validation-org")
+    response = make_provider(client, protocol="unknown")
+    assert response.status_code == 422
+    assert response.json()["code"] == "VALIDATION_ERROR"
+    assert client.post(
+        f"{MODELS}/bindings",
+        json={"cli_key": "tianyi", "provider_id": "p"},
+        headers=CSRF_HEADERS,
+    ).status_code == 422
+
+
+def test_migration_0010_converts_legacy_presets(monkeypatch) -> None:
+    """The 0009 -> 0010 upgrade copies legacy sources into the three layers."""
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy.engine import make_url
+
+    from tests import chat_helpers
+
+    base_url = make_url(chat_helpers.test_database_url())
+    schema = "superagent_migration_test"
+    url = base_url.set(database=schema).render_as_string(hide_password=False)
+    monkeypatch.setenv("CHAT_TEST_DATABASE_URL", url)
+    engine = chat_helpers.create_chat_database()
+    alembic = Config("/home/linux/SuperAgent/backend/alembic.ini")
+    try:
+        monkeypatch.setattr(settings, "db_name", schema)
+        command.downgrade(alembic, "0009")
+        from app.models.crypto import encrypt_api_key
+
+        with engine.begin() as connection:
+            now = utc_now()
+            connection.execute(
+                text(
+                    "INSERT INTO organizations (id,name,slug,identity_id,created_at) "
+                    "VALUES ('org-1','Org','org-1','identity-1',:now)"
+                ),
+                {"now": now},
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO chat_sessions (id,identity_id,agent_id,title,workspace_ref,"
+                    "status,cli_type,created_at,updated_at) "
+                    "VALUES ('sess-1','identity-1','agent','t','chat/sess-1','idle','claude',:now,:now)"
+                ),
+                {"now": now},
+            )
+            for source_id, preset, name, base, catalog_id in (
+                ("src-tianyi", "tianyi", "Legacy Tianyi", "https://ai.ctaigw.cn/coding", ""),
+                ("src-glm", "glm", "Legacy GLM", "https://open.bigmodel.cn/api/anthropic", "glm-test"),
+            ):
+                connection.execute(
+                    text(
+                        "INSERT INTO model_sources (id,identity_id,name,preset,cli_label,base_url,"
+                        "models_url,api_key_encrypted,enabled,selected_model_id,created_at,updated_at) "
+                        "VALUES (:id,'identity-1',:name,:preset,'legacy',:base,'',:cipher,1,"
+                        ":selected,:now,:now)"
+                    ),
+                    {
+                        "id": source_id,
+                        "name": name,
+                        "preset": preset,
+                        "base": base,
+                        "cipher": encrypt_api_key(API_KEY),
+                        "selected": catalog_id,
+                        "now": now,
+                    },
+                )
+                if catalog_id:
+                    connection.execute(
+                        text(
+                            "INSERT INTO model_catalog (id,identity_id,source_id,model_id,name,"
+                            "description,available,created_at,updated_at) "
+                            "VALUES (:id,'identity-1',:source,:model,:model,'',1,:now,:now)"
+                        ),
+                        {
+                            "id": "cat-1",
+                            "source": source_id,
+                            "model": catalog_id,
+                            "now": now,
+                        },
+                    )
+        command.upgrade(alembic, "0010")
+
+        with engine.connect() as connection:
+            revision = connection.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalar_one()
+            assert revision == "0010"
+            assert connection.execute(
+                text("SELECT COUNT(*) FROM model_sources")
+            ).scalar_one() == 2  # legacy tables are kept for one version
+
+            tianyi = connection.execute(
+                text(
+                    "SELECT id,kind,protocol,model_source FROM model_providers "
+                    "WHERE name='Legacy Tianyi'"
+                )
+            ).one()
+            assert tuple(tianyi)[1:] == ("relay", "anthropic", "static")
+            assert connection.execute(
+                text(
+                    "SELECT COUNT(*) FROM provider_models WHERE provider_id=:pid"
+                ),
+                {"pid": tianyi[0]},
+            ).scalar_one() == 7
+            tianyi_binding = connection.execute(
+                text(
+                    "SELECT cli_key FROM cli_provider_bindings WHERE provider_id=:pid"
+                ),
+                {"pid": tianyi[0]},
+            ).scalar_one()
+            assert tianyi_binding == "claude"
+
+            glm = connection.execute(
+                text(
+                    "SELECT id FROM model_providers WHERE name='Legacy GLM'"
+                )
+            ).scalar_one()
+            glm_binding = connection.execute(
+                text(
+                    "SELECT cli_key,default_model_id FROM cli_provider_bindings "
+                    "WHERE provider_id=:pid"
+                ),
+                {"pid": glm},
+            ).one()
+            assert glm_binding[0] == "zcode"
+            selected = connection.execute(
+                text(
+                    "SELECT call_name FROM provider_models WHERE id=:id"
+                ),
+                {"id": glm_binding[1]},
+            ).scalar_one()
+            assert selected == "glm-test"
+            session = connection.execute(
+                text("SELECT cli_key,binding_id,model_ref FROM chat_sessions WHERE id='sess-1'")
+            ).one()
+            assert session[0] == "claude"
+            assert session[1]  # bound to the migrated Claude/relay binding
+    finally:
+        chat_helpers.drop_chat_database(engine)

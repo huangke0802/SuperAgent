@@ -51,6 +51,16 @@ def source_exists() -> ModelError:
     return ModelError(409)
 
 
+# The three-layer API keeps the same safe codes and messages; the legacy
+# helpers above remain for callers that still handle the old tables.
+def provider_not_found() -> ModelError:
+    return source_not_found()
+
+
+def provider_exists() -> ModelError:
+    return source_exists()
+
+
 def validation_error(message: str) -> ModelError:
     return ModelError(422, "VALIDATION_ERROR", message)
 

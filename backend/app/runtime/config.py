@@ -26,6 +26,7 @@ class RuntimeConfig:
     retention_seconds: float
     reaper_interval_seconds: float
     docker_image: str
+    cli_image: str
     docker_network: str
     docker_memory: str
     docker_cpus: str
@@ -68,6 +69,7 @@ def runtime_config_from_settings(settings: Settings) -> RuntimeConfig:
         retention_seconds=float(settings.runtime_retention_seconds),
         reaper_interval_seconds=float(settings.runtime_reaper_interval_seconds),
         docker_image=settings.runtime_docker_image,
+        cli_image=settings.runtime_cli_image,
         docker_network=settings.runtime_docker_network,
         docker_memory=settings.runtime_docker_memory,
         docker_cpus=settings.runtime_docker_cpus,

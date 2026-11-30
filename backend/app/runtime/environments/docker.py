@@ -141,7 +141,12 @@ class DockerPlugin(EnvironmentPlugin):
             env_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
             env_file.chmod(0o600)
             command.append(f"--env-file={env_file}")
-        command.extend([self.config.docker_image, spec.program, *spec.args])
+        image = (
+            self.config.cli_image
+            if spec.cli_id in {"claude", "kimi", "zcode", "qwen", "qoder"}
+            else self.config.docker_image
+        )
+        command.extend([image, spec.program, *spec.args])
 
         try:
             process = await asyncio.create_subprocess_exec(

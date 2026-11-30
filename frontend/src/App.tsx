@@ -68,7 +68,11 @@ function AdminView() {
       <section className="admin" aria-label="管理">
         <div className="admin__head">
           <h1 className="admin__title">{current.label}</h1>
-          <p className="admin__sub">管理入口 · 尚未实现</p>
+          <p className="admin__sub">
+            {section === 'models'
+              ? '分别管理本机 CLI 引擎、模型服务和 CLI 绑定。'
+              : '管理入口 · 尚未实现'}
+          </p>
         </div>
         <div className="admin__body">
           {section === 'models' ? (

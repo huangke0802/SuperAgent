@@ -76,6 +76,10 @@ class ChatSession(Base):
     # runtime state and is never overloaded for archive/delete.
     archived_at: Mapped[datetime | None] = mapped_column(_TIMESTAMP, nullable=True)
     deleted_at: Mapped[datetime | None] = mapped_column(_TIMESTAMP, nullable=True)
+    # Session-level CLI/provider/model selection, added by migration 0010.
+    cli_key: Mapped[str] = mapped_column(String(32), nullable=False, default="local")
+    binding_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    model_ref: Mapped[str | None] = mapped_column(String(191), nullable=True)
 
 
 class ChatRun(Base):
@@ -496,6 +500,123 @@ class ModelCatalog(Base):
     supports_reasoning: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     available: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     checked_at: Mapped[datetime | None] = mapped_column(_TIMESTAMP, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+
+
+class CliEngine(Base):
+    """A globally installed CLI program. Relay APIs are never CLI engines."""
+
+    __tablename__ = "cli_engines"
+    __table_args__ = (UniqueConstraint("key", name="uq_cli_engines_key"),)
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    key: Mapped[str] = mapped_column(String(32), nullable=False)
+    label: Mapped[str] = mapped_column(String(64), nullable=False)
+    program: Mapped[str] = mapped_column(String(120), nullable=False)
+    install_command: Mapped[str] = mapped_column(_LONG_TEXT, nullable=False, default="")
+    version_command: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    config_home_env: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    config_dir: Mapped[str] = mapped_column(String(120), nullable=False, default="")
+    headless_template: Mapped[str] = mapped_column(_LONG_TEXT, nullable=False, default="")
+    output_format: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    supports_resume: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    adapter: Mapped[str] = mapped_column(String(32), nullable=False)
+    active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+
+
+class CliInstallation(Base):
+    """Last installation check for one CLI engine, global to the deployment."""
+
+    __tablename__ = "cli_installations"
+    __table_args__ = (UniqueConstraint("cli_key", name="uq_cli_installations_cli_key"),)
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    cli_key: Mapped[str] = mapped_column(String(32), nullable=False)
+    installed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    version: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    checked_at: Mapped[datetime | None] = mapped_column(_TIMESTAMP, nullable=True)
+    last_error: Mapped[str | None] = mapped_column(String(255), nullable=True)
+
+
+class ModelProvider(Base):
+    """An official API or a relay endpoint. Not a CLI program."""
+
+    __tablename__ = "model_providers"
+    __table_args__ = (
+        UniqueConstraint("identity_id", "name", name="uq_model_providers_identity_name"),
+        Index("ix_model_providers_identity_created", "identity_id", "created_at", "id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    identity_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    name: Mapped[str] = mapped_column(String(64), nullable=False)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    vendor: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    protocol: Mapped[str] = mapped_column(String(32), nullable=False)
+    base_url: Mapped[str] = mapped_column(String(512), nullable=False, default="")
+    models_url: Mapped[str] = mapped_column(String(512), nullable=False, default="")
+    # Fernet ciphertext only; the mask is derived before persistence.
+    api_key_cipher: Mapped[str] = mapped_column(Text, nullable=False)
+    api_key_masked: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    model_source: Mapped[str] = mapped_column(String(16), nullable=False, default="auto")
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
+    last_checked_at: Mapped[datetime | None] = mapped_column(_TIMESTAMP, nullable=True)
+    last_error: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+
+
+class ProviderModel(Base):
+    """One callable model of a provider. `call_id` may be blank for relays."""
+
+    __tablename__ = "provider_models"
+    __table_args__ = (
+        UniqueConstraint("provider_id", "call_name", name="uq_provider_models_provider_call"),
+        Index("ix_provider_models_identity_provider", "identity_id", "provider_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    provider_id: Mapped[str] = mapped_column(
+        String(32),
+        ForeignKey("model_providers.id", name="fk_provider_models_provider", ondelete="CASCADE"),
+        nullable=False,
+    )
+    identity_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    call_name: Mapped[str] = mapped_column(String(191), nullable=False)
+    call_id: Mapped[str] = mapped_column(String(191), nullable=False, default="")
+    display_name: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    context_size: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    capabilities_json: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    available: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    checked_at: Mapped[datetime | None] = mapped_column(_TIMESTAMP, nullable=True)
+
+
+class CliProviderBinding(Base):
+    """Which provider a CLI uses, and which model it defaults to."""
+
+    __tablename__ = "cli_provider_bindings"
+    __table_args__ = (
+        UniqueConstraint(
+            "identity_id", "cli_key", "provider_id", name="uq_cli_provider_bindings_scope"
+        ),
+        Index("ix_cli_provider_bindings_identity_cli", "identity_id", "cli_key"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    identity_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    cli_key: Mapped[str] = mapped_column(String(32), nullable=False)
+    provider_id: Mapped[str] = mapped_column(
+        String(32),
+        ForeignKey("model_providers.id", name="fk_cli_provider_bindings_provider", ondelete="CASCADE"),
+        nullable=False,
+    )
+    priority: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    default_model_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
     created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
 

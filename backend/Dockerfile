@@ -1,5 +1,8 @@
 FROM python:3.12-slim
 
+# API image only: real CLI programs live in the optional runtime.Dockerfile
+# image and are never installed here.
+
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     UV_LINK_MODE=copy

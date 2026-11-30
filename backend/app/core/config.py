@@ -47,6 +47,7 @@ class Settings(BaseSettings):
     runtime_force_grace_seconds: float = Field(default=5.0, ge=0, le=60)
     runtime_retention_seconds: float = Field(default=600.0, ge=0)
     runtime_docker_image: str = "superagent-runtime-mock:local"
+    runtime_cli_image: str = "superagent-runtime-cli:local"
     runtime_docker_network: str = "none"
     runtime_docker_memory: str = "512m"
     runtime_docker_cpus: str = "1.0"

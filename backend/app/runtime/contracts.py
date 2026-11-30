@@ -74,6 +74,11 @@ class RunRequest:
     # Database-backed model configuration. Never logged, never sent by the browser.
     extra_env: dict[str, str] = field(default_factory=dict)
     allowed_model_ids: list[str] | None = None
+    # CLI engine resolved from the three-layer model configuration. The browser
+    # never supplies any of these fields.
+    cli_key: str = "local"
+    config_home: Path | None = None
+    provider_env_ref: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

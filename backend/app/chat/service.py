@@ -17,7 +17,7 @@ from ..auth.context import current_identity
 from ..core.config import Settings
 from ..db import session as db_session
 from ..db.models import utc_now
-from ..models.runtime_env import active_env_for_identity
+from ..models.runtime_env import resolve_runtime_selection
 from ..runtime.adapters import ADAPTER_FACTORIES
 from ..runtime.config import RuntimeConfig
 from ..runtime.contracts import EventType, RunEvent, RunRequest, RunResult, Usage
@@ -370,28 +370,38 @@ class ChatService:
         collector = _Collector(self.cfg.max_reply_bytes)
         handle: RunHandle | None = None
         try:
-            # A background turn without a bound identity keeps the original
-            # server-side configuration; the browser never supplies model data.
+            # A background turn without a binding keeps the original server-side
+            # CLI configuration; the browser never supplies model data.
             identity_id = current_identity.get()
-            if identity_id:
-                extra_env, source_model_id, allowed_model_ids = await asyncio.to_thread(
-                    active_env_for_identity, identity_id
+            selection = (
+                await asyncio.to_thread(
+                    resolve_runtime_selection,
+                    identity_id,
+                    session_id=turn.session_id,
+                    workspace=record.workspace,
                 )
-            else:
-                extra_env, source_model_id, allowed_model_ids = {}, None, []
+                if identity_id
+                else None
+            )
+            bound = selection is not None and selection.cli_key != "local"
             request = RunRequest(
                 goal=record.content,
                 workspace=record.workspace,
-                adapter=self.cfg.adapter,
+                adapter=selection.adapter if bound else self.cfg.adapter,
                 environment=self.cfg.environment,
                 timeout_seconds=min(
                     self.cfg.timeout_seconds, self.runtime.config.timeout_seconds
                 ),
                 session_ref=record.session_ref,
-                model_id=source_model_id or self.cfg.model_id,
+                model_id=(selection.model_id if bound else None) or self.cfg.model_id,
                 request_id=record.request_id,
-                extra_env=extra_env,
-                allowed_model_ids=allowed_model_ids or None,
+                extra_env=selection.extra_env if bound else {},
+                allowed_model_ids=(
+                    list(selection.allowed_model_ids) if bound and selection.allowed_model_ids else None
+                ),
+                cli_key=selection.cli_key if bound else "local",
+                config_home=selection.config_home if bound else None,
+                provider_env_ref=selection.provider_env_ref if bound else None,
             )
             # Write-ahead: the run is handed over only once the database says so.
             # Otherwise a restart could not tell it from a run whose CLI is alive.

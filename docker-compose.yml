@@ -41,6 +41,8 @@ services:
       RUNTIME_TIMEOUT_SECONDS: ${RUNTIME_TIMEOUT_SECONDS:-120}
       RUNTIME_ALLOW_ENV_KEYS: ${RUNTIME_ALLOW_ENV_KEYS:-}
       RUNTIME_ALLOWED_MODEL_IDS: ${RUNTIME_ALLOWED_MODEL_IDS:-}
+      # Only used when RUNTIME_ENVIRONMENT=docker and the CLI image is built.
+      RUNTIME_CLI_IMAGE: ${RUNTIME_CLI_IMAGE:-superagent-runtime-cli:local}
       CHAT_IDENTITY_ID: ${CHAT_IDENTITY_ID:-local-dev}
       CHAT_AGENT_ID: ${CHAT_AGENT_ID:-superagent-default}
       CHAT_MAX_MESSAGE_BYTES: ${CHAT_MAX_MESSAGE_BYTES:-32768}
@@ -84,6 +86,23 @@ services:
     depends_on:
       mysql:
         condition: service_started
+
+  # Optional real-CLI image, never built or started by the default Compose
+  # commands. Build/verify with:
+  #   docker compose --profile cli build cli-runtime
+  #   docker compose --profile cli run --rm cli-runtime claude --version
+  # The CLI programs are NOT installed in the backend API image.
+  cli-runtime:
+    profiles: ["cli"]
+    build:
+      context: ./backend
+      dockerfile: runtime.Dockerfile
+    image: ${RUNTIME_CLI_IMAGE:-superagent-runtime-cli:local}
+    network_mode: none
+    volumes:
+      - runtime_workspaces:/workspace
+    working_dir: /workspace
+    user: "10001:10001"
 
   frontend:
     build: ./frontend
