@@ -44,6 +44,7 @@ class EventType(str, Enum):
     OUTPUT = "output"
     USAGE = "usage"
     ERROR = "error"
+    TRACE = "trace"
     FINISHED = "finished"
 
 
@@ -74,7 +75,7 @@ class RunRequest:
 
 @dataclass(frozen=True, slots=True)
 class ParsedEvent:
-    kind: Literal["output", "usage", "error", "result"]
+    kind: Literal["output", "usage", "error", "result", "trace"]
     text: str | None = None
     stream: str | None = None
     usage: Usage | None = None
@@ -83,6 +84,8 @@ class ParsedEvent:
     session_ref: str | None = None
     result_text: str | None = None
     is_error: bool = False
+    # Structured, redacted trace metadata. Raw tool input/output is never included.
+    trace: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,6 +100,7 @@ class RunEvent:
     error_category: str | None = None
     final_status: FinalStatus | None = None
     result_text: str | None = None
+    trace: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)

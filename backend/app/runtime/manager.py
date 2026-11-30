@@ -499,6 +499,10 @@ class RuntimeManager:
         if item.kind == "output":
             await self._emit(handle, EventType.OUTPUT, text=item.text, stream=item.stream)
             return
+        if item.kind == "trace":
+            if item.trace:
+                await self._emit(handle, EventType.TRACE, trace=item.trace)
+            return
         if item.kind == "usage":
             if handle._result is None and item.usage is not None:
                 await self._emit(handle, EventType.USAGE, usage=item.usage)

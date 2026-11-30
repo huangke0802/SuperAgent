@@ -8,10 +8,14 @@ import {
   ChatApiError,
   type SseEvent,
   type StreamEvent,
+  archiveSession,
   createSseParser,
+  deleteSession,
   describeError,
   fetchMessages,
+  fetchTrace,
   listSessions,
+  renameSession,
   requestStop,
   sendMessage,
 } from '../src/api/chat.ts'
@@ -393,6 +397,35 @@ test('a session list without the `sessions` array is an error, never a crash lat
   })
 })
 
+test('trace reads the session-scoped run endpoint', async () => {
+  const trace = {
+    session_id: 's1',
+    run_id: 'r1',
+    request_id: 'req-1',
+    runtime_run_id: 'runtime-1',
+    status: 'succeeded',
+    error: null,
+    timestamps: { created_at: null, submitted_at: null, started_at: null, ended_at: null },
+    context: {
+      adapter: 'mock',
+      environment: 'local',
+      model: null,
+      permission_mode: 'default',
+      workspace_ref: 'chat/s1',
+      cli_env_key: null,
+      cli_session_id: null,
+    },
+    usage: null,
+    events: [],
+  }
+  assert.deepEqual(
+    await withEnvelope({ code: 'OK', message: 'success', data: trace, request_id: 'r5' }, () =>
+      fetchTrace('s1', 'r1'),
+    ),
+    trace,
+  )
+})
+
 test('history and stop read the documented `data` fields', async () => {
   const history = { session_id: 's1', status: 'running', error: null, messages: [] }
   assert.deepEqual(
@@ -404,4 +437,44 @@ test('history and stop read the documented `data` fields', async () => {
     await withEnvelope({ code: 'OK', message: 'success', data: stop, request_id: 'r4' }, () => requestStop('s1')),
     stop,
   )
+})
+
+test('session lifecycle actions use the documented methods and payloads', async () => {
+  const session = {
+    session_id: 's1',
+    title: '新标题',
+    status: 'idle',
+    updated_at: null,
+    archived_at: null,
+    error: null,
+  }
+  const calls: Array<{ url: string; method: string; body: string | null }> = []
+  const original = globalThis.fetch
+  globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : String(input)
+    calls.push({
+      url,
+      method: init?.method ?? 'GET',
+      body: typeof init?.body === 'string' ? init.body : null,
+    })
+    const data = url.includes('/sessions?') ? { sessions: [session] } : session
+    return new Response(
+      JSON.stringify({ code: 'OK', message: 'success', data, request_id: 'r6' }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    )
+  }) as typeof fetch
+  try {
+    assert.deepEqual(await listSessions(true), [session])
+    assert.deepEqual(await renameSession('s1', '新标题'), session)
+    assert.deepEqual(await archiveSession('s1', true), session)
+    assert.deepEqual(await deleteSession('s1'), session)
+    assert.deepEqual(calls, [
+      { url: '/api/v1/chat/sessions?include_archived=true', method: 'GET', body: null },
+      { url: '/api/v1/chat/sessions/s1', method: 'PATCH', body: '{"title":"新标题"}' },
+      { url: '/api/v1/chat/sessions/s1/archive', method: 'POST', body: '{"archived":true}' },
+      { url: '/api/v1/chat/sessions/s1', method: 'DELETE', body: null },
+    ])
+  } finally {
+    globalThis.fetch = original
+  }
 })

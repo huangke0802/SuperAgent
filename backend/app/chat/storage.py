@@ -7,7 +7,7 @@ connection or lock is held while the CLI is running.
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -15,7 +15,14 @@ from typing import Any
 from sqlalchemy import select
 
 from ..db.ids import new_id
-from ..db.models import ChatMessage, ChatRun, ChatSession, ChatUsage, utc_now
+from ..db.models import (
+    ChatMessage,
+    ChatRun,
+    ChatRunEvent,
+    ChatSession,
+    ChatUsage,
+    utc_now,
+)
 from .config import ChatConfig
 from .errors import ChatError, session_busy
 from .usage import UsageTotal
@@ -133,6 +140,20 @@ class TurnOutcome:
     block_code: str | None = None
 
 
+@dataclass(frozen=True)
+class TraceRecord:
+    """One normalized Runtime event waiting to be written to `chat_run_events`."""
+
+    run_id: str
+    sequence: int
+    type: str
+    created_at: datetime
+    stream: str | None = None
+    error_category: str | None = None
+    final_status: str | None = None
+    trace: dict[str, Any] = field(default_factory=dict)
+
+
 def _session_error(session: ChatSession) -> dict[str, Any] | None:
     if session.status == "blocked":
         return {
@@ -153,6 +174,7 @@ def session_payload(session: ChatSession, override: str | None = None) -> dict[s
         "status": status,
         "error": error,
         "updated_at": iso(session.updated_at),
+        "archived_at": iso(session.archived_at),
     }
 
 
@@ -210,19 +232,62 @@ def create_session(db, cfg: ChatConfig) -> ChatSession:  # noqa: ANN001
 
 def get_session(db, cfg: ChatConfig, session_id: str) -> ChatSession:  # noqa: ANN001
     session = db.get(ChatSession, session_id)
-    # An unknown id and a foreign id look identical to the caller.
-    if session is None or session.identity_id != cfg.identity_id:
+    # An unknown id, a foreign id and a deleted id look identical to the caller.
+    if (
+        session is None
+        or session.identity_id != cfg.identity_id
+        or session.deleted_at is not None
+    ):
         raise ChatError(404, "NOT_FOUND", "会话不存在")
     return session
 
 
-def list_sessions(db, cfg: ChatConfig) -> list[ChatSession]:  # noqa: ANN001
-    statement = (
-        select(ChatSession)
-        .where(ChatSession.identity_id == cfg.identity_id)
-        .order_by(ChatSession.created_at.desc(), ChatSession.id.desc())
+def list_sessions(  # noqa: ANN001
+    db, cfg: ChatConfig, include_archived: bool = False
+) -> list[ChatSession]:
+    statement = select(ChatSession).where(
+        ChatSession.identity_id == cfg.identity_id,
+        ChatSession.deleted_at.is_(None),
     )
+    if include_archived:
+        statement = statement.where(ChatSession.archived_at.isnot(None))
+    else:
+        statement = statement.where(ChatSession.archived_at.is_(None))
+    statement = statement.order_by(ChatSession.created_at.desc(), ChatSession.id.desc())
     return list(db.scalars(statement))
+
+
+def _ensure_mutable(session: ChatSession) -> None:
+    if session.status in RUNNING_STATUSES or session.current_run_id is not None:
+        raise ChatError(409, "SESSION_RUNNING", "会话正在生成回复，请等待结束或先停止")
+
+
+def rename_session(  # noqa: ANN001
+    db, cfg: ChatConfig, session_id: str, title: str
+) -> ChatSession:
+    session = get_session(db, cfg, session_id)
+    session.title = title
+    session.updated_at = utc_now()
+    return session
+
+
+def set_archived(  # noqa: ANN001
+    db, cfg: ChatConfig, session_id: str, archived: bool
+) -> ChatSession:
+    session = get_session(db, cfg, session_id)
+    _ensure_mutable(session)
+    session.archived_at = utc_now() if archived else None
+    session.updated_at = utc_now()
+    return session
+
+
+def soft_delete_session(db, cfg: ChatConfig, session_id: str) -> ChatSession:  # noqa: ANN001
+    session = get_session(db, cfg, session_id)
+    _ensure_mutable(session)
+    session.deleted_at = utc_now()
+    session.archived_at = None
+    session.updated_at = utc_now()
+    return session
 
 
 def load_messages(  # noqa: ANN001
@@ -300,6 +365,7 @@ def begin_turn(
             config_snapshot=snapshot,
             status="pending",
             created_at=now,
+            request_id=request_id,
         )
     )
     if session.title == cfg.default_title:
@@ -328,6 +394,7 @@ def _config_snapshot(cfg: ChatConfig) -> dict[str, Any]:
         "environment": cfg.environment,
         "model_id": cfg.model_id,
         "timeout_seconds": cfg.timeout_seconds,
+        "permission_mode": cfg.permission_mode,
         "cli_env_key": cfg.cli_env_key,
     }
 
@@ -491,6 +558,96 @@ def _write_usage(db, run: ChatRun, total: UsageTotal) -> None:  # noqa: ANN001
     else:
         for key, value in values.items():
             setattr(existing, key, value)
+
+
+def append_trace_events(db, records: list[TraceRecord]) -> None:  # noqa: ANN001
+    """Write normalized trace events once; duplicate sequences are ignored."""
+    for record in records:
+        if db.get(ChatRunEvent, (record.run_id, record.sequence)) is not None:
+            continue
+        db.add(
+            ChatRunEvent(
+                run_id=record.run_id,
+                sequence=record.sequence,
+                type=record.type,
+                stream=record.stream,
+                error_category=record.error_category,
+                final_status=record.final_status,
+                trace=dict(record.trace),
+                created_at=record.created_at,
+            )
+        )
+
+
+def load_trace(  # noqa: ANN001
+    db, cfg: ChatConfig, session_id: str, run_id: str
+) -> dict[str, Any]:
+    """Return one run's trace, scoped to a session this identity owns."""
+    session = get_session(db, cfg, session_id)
+    run = db.get(ChatRun, run_id)
+    if run is None or run.session_id != session_id:
+        raise ChatError(404, "NOT_FOUND", "运行记录不存在")
+    rows = list(
+        db.scalars(
+            select(ChatRunEvent)
+            .where(ChatRunEvent.run_id == run_id)
+            .order_by(ChatRunEvent.sequence.asc())
+        )
+    )
+    usage = db.get(ChatUsage, run_id)
+    return trace_payload(run, session, rows, usage)
+
+
+def trace_payload(  # noqa: ANN001
+    run: ChatRun,
+    session: ChatSession,
+    rows: list[ChatRunEvent],
+    usage: ChatUsage | None,
+) -> dict[str, Any]:
+    events: list[dict[str, Any]] = []
+    cli_session_id: str | None = None
+    for row in rows:
+        trace = dict(row.trace or {})
+        ref = trace.get("session_ref")
+        if cli_session_id is None and isinstance(ref, str) and ref:
+            cli_session_id = ref
+        events.append(
+            {
+                **trace,
+                "sequence": row.sequence,
+                "type": row.type,
+                "timestamp": iso(row.created_at),
+                "stream": row.stream,
+                "error_category": row.error_category,
+                "final_status": row.final_status,
+            }
+        )
+    config = run.config_snapshot or {}
+    return {
+        "session_id": run.session_id,
+        "run_id": run.id,
+        "request_id": run.request_id,
+        "runtime_run_id": run.runtime_run_id,
+        "status": run.status,
+        "error": error_payload(run.error_category, run.error_message),
+        "timestamps": {
+            "created_at": iso(run.created_at),
+            "submitted_at": iso(run.submitted_at),
+            "started_at": iso(run.started_at),
+            "ended_at": iso(run.ended_at),
+        },
+        "context": {
+            "adapter": config.get("adapter"),
+            "environment": config.get("environment"),
+            "model": config.get("model_id"),
+            "permission_mode": config.get("permission_mode"),
+            "workspace_ref": session.workspace_ref,
+            "cli_env_key": config.get("cli_env_key"),
+            "cli_session_id": cli_session_id or session.cli_session_id,
+        },
+        "usage": _usage_payload(usage),
+        "events": events,
+    }
 
 
 def recover_interrupted(db) -> dict[str, int]:  # noqa: ANN001

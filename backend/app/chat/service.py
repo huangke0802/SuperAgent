@@ -39,10 +39,16 @@ from .storage import (
     mark_submitted,
     message_payload,
     recover_interrupted,
+    rename_session,
+    set_archived,
+    soft_delete_session,
+    append_trace_events,
+    load_trace,
     resume_environment_key,
     safe_category,
     safe_message,
     save_final,
+    TraceRecord,
     session_payload,
 )
 from .usage import UsageTotal, aggregate_usage
@@ -71,6 +77,7 @@ def chat_config_from(settings: Settings, runtime_config: RuntimeConfig) -> ChatC
         timeout_seconds=runtime_config.timeout_seconds,
         # One allow-listed model can be fixed server-side; the browser never sends one.
         model_id=allowed_models[0] if len(allowed_models) == 1 else None,
+        permission_mode=runtime_config.claude_permission_mode,
         workspace_root=runtime_config.workspace_root,
         resume_supported=resume_supported,
         cli_env_key=resume_environment_key(adapter, environment, runtime_config.workspace_root),
@@ -90,6 +97,7 @@ class ActiveTurn:
         self.cancel_sent = False
         self.error_published = False
         self.done = False
+        self.trace_buffer: list[TraceRecord] = []
         self.ready = asyncio.Event()
         self.task: asyncio.Task[None] | None = None
 
@@ -226,13 +234,33 @@ class ChatService:
                 "created_at": iso(session.created_at),
             }
 
-    def list_sessions(self) -> list[dict[str, Any]]:
+    def list_sessions(self, include_archived: bool = False) -> list[dict[str, Any]]:
         with db_session.SessionLocal() as db:
-            sessions = list_sessions(db, self.cfg)
+            sessions = list_sessions(db, self.cfg, include_archived)
             return [
                 session_payload(session, self._status_override(session.id))
                 for session in sessions
             ]
+
+    def rename(self, session_id: str, title: object) -> dict[str, Any]:
+        if not isinstance(title, str):
+            raise ChatError(422, "VALIDATION_ERROR", "标题格式不正确")
+        cleaned = title.strip()
+        if not cleaned or len(cleaned) > 120:
+            raise ChatError(422, "VALIDATION_ERROR", "标题不能为空且不能超过 120 字符")
+        with db_session.SessionLocal() as db, db.begin():
+            session = rename_session(db, self.cfg, session_id, cleaned)
+            return session_payload(session, self._status_override(session.id))
+
+    def archive(self, session_id: str, archived: bool) -> dict[str, Any]:
+        with db_session.SessionLocal() as db, db.begin():
+            session = set_archived(db, self.cfg, session_id, archived)
+            return session_payload(session, self._status_override(session.id))
+
+    def delete(self, session_id: str) -> dict[str, Any]:
+        with db_session.SessionLocal() as db, db.begin():
+            session = soft_delete_session(db, self.cfg, session_id)
+            return session_payload(session, self._status_override(session.id))
 
     def messages(self, session_id: str) -> dict[str, Any]:
         with db_session.SessionLocal() as db:
@@ -245,6 +273,10 @@ class ChatService:
                 "error": head["error"],
                 "messages": [message_payload(message, usage) for message, usage in rows],
             }
+
+    def trace(self, session_id: str, run_id: str) -> dict[str, Any]:
+        with db_session.SessionLocal() as db:
+            return load_trace(db, self.cfg, session_id, run_id)
 
     def _begin(self, session_id: str, content: str, request_id: str | None) -> TurnRecord:
         with db_session.SessionLocal() as db, db.begin():
@@ -387,21 +419,106 @@ class ChatService:
             raise
         except Exception as exc:  # noqa: BLE001 - never leave a run pending
             logger.error(
-                "chat turn crashed",
-                extra={
-                    "run_id": turn.run_id,
-                    "error_type": type(exc).__name__,
-                    "error_category": "internal_error",
-                },
+                    "chat turn crashed",
+                    extra={
+                        "run_id": turn.run_id,
+                        "error_type": type(exc).__name__,
+                        "error_category": "internal_error",
+                    },
             )
             try:
                 await self._complete(turn, handle, self._submit_failure(turn.run_id, exc))
             except Exception:  # noqa: BLE001 - database may be down; restart marks it
                 logger.error("chat turn could not save its failure", extra={"run_id": turn.run_id})
 
+    @staticmethod
+    def _trace_usage(usage: Usage | None) -> dict[str, Any]:
+        if usage is None:
+            return {}
+        values = {
+            "input_tokens": usage.input_tokens,
+            "output_tokens": usage.output_tokens,
+            "cache_read_tokens": usage.cache_read_tokens,
+            "cache_write_tokens": usage.cache_write_tokens,
+            "cost_usd": usage.cost_usd,
+            "source": usage.source,
+            "cumulative": usage.cumulative,
+        }
+        return {key: value for key, value in values.items() if value is not None}
+
+    def _trace_record(self, run_id: str, event: RunEvent) -> TraceRecord:
+        if event.type is EventType.TRACE:
+            trace = dict(event.trace or {}) or {"kind": "trace"}
+        elif event.type is EventType.STARTED:
+            trace = {"kind": "runtime.started"}
+        elif event.type is EventType.OUTPUT:
+            trace = {"kind": "output", "bytes": len((event.text or "").encode("utf-8"))}
+            if event.stream:
+                trace["stream"] = event.stream
+        elif event.type is EventType.USAGE:
+            trace = {"kind": "usage", **self._trace_usage(event.usage)}
+        elif event.type is EventType.ERROR:
+            category = safe_category(event.error_category)
+            trace = {"kind": "runtime.error", "category": category}
+        elif event.type is EventType.FINISHED:
+            trace = {"kind": "runtime.finished"}
+            if event.final_status is not None:
+                trace["status"] = event.final_status.value
+        else:
+            trace = {"kind": event.type.value}
+        return TraceRecord(
+            run_id=run_id,
+            sequence=event.sequence,
+            type=event.type.value,
+            created_at=_naive(event.timestamp) or utc_now(),
+            stream=event.stream,
+            error_category=(
+                safe_category(event.error_category)
+                if event.type is EventType.ERROR
+                else None
+            ),
+            final_status=(
+                event.final_status.value if event.final_status is not None else None
+            ),
+            trace=trace,
+        )
+
+    def _write_trace(self, run_id: str, records: list[TraceRecord]) -> None:
+        with db_session.SessionLocal() as db, db.begin():
+            append_trace_events(db, records)
+
+    async def _flush_trace(self, turn: ActiveTurn) -> None:
+        if not turn.trace_buffer or turn.run_id is None:
+            return
+        records = list(turn.trace_buffer)
+        turn.trace_buffer.clear()
+        try:
+            await asyncio.to_thread(self._write_trace, turn.run_id, records)
+        except Exception as exc:  # noqa: BLE001 - tracing is best-effort
+            logger.warning(
+                "chat trace events not saved",
+                extra={
+                    "run_id": turn.run_id,
+                    "error_type": type(exc).__name__,
+                    "error_category": "save_failed",
+                },
+            )
+
+    async def _queue_trace(self, turn: ActiveTurn, event: RunEvent) -> None:
+        if turn.run_id is None:
+            return
+        turn.trace_buffer.append(self._trace_record(turn.run_id, event))
+        if len(turn.trace_buffer) >= 16 or event.type in {
+            EventType.TRACE,
+            EventType.ERROR,
+            EventType.FINISHED,
+        }:
+            await self._flush_trace(turn)
+
     async def _on_event(
         self, turn: ActiveTurn, event: RunEvent, collector: _Collector
     ) -> None:
+        await self._queue_trace(turn, event)
         base = self._base(turn)
         channel = turn.channel
         if event.type is EventType.STARTED:
@@ -497,6 +614,7 @@ class ChatService:
         self, turn: ActiveTurn, handle: RunHandle | None, outcome: TurnOutcome
     ) -> None:
         # Whatever happens below, the display stream must be closed.
+        await self._flush_trace(turn)
         try:
             if handle is not None:
                 self._release(handle)
@@ -664,7 +782,11 @@ class ChatService:
             )
 
     def _base(self, turn: ActiveTurn) -> dict[str, Any]:
-        return {"session_id": turn.session_id, "run_id": turn.run_id}
+        return {
+            "session_id": turn.session_id,
+            "run_id": turn.run_id,
+            "request_id": turn.record.request_id if turn.record is not None else None,
+        }
 
 
 __all__ = ["ActiveTurn", "ChatService", "chat_config_from"]

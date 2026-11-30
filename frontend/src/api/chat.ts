@@ -31,6 +31,7 @@ export type ChatSession = {
   title: string
   status: SessionStatus
   updated_at: string | null
+  archived_at?: string | null
   error: ChatError | null
 }
 
@@ -51,6 +52,54 @@ export type MessagesResponse = {
   status: SessionStatus
   error: ChatError | null
   messages: ChatMessage[]
+}
+
+export type TraceEvent = {
+  sequence: number
+  type: string
+  timestamp: string | null
+  kind?: string
+  stream?: string | null
+  error_category?: string | null
+  final_status?: string | null
+  tool_id?: string
+  call_tool_id?: string
+  tool_name?: string
+  tool_phase?: string
+  input_keys?: string[]
+  input_bytes?: number
+  output_bytes?: number
+  is_error?: boolean
+  session_ref?: string
+  model?: string
+  duration_ms?: number
+  [key: string]: unknown
+}
+
+export type RunTrace = {
+  session_id: string
+  run_id: string
+  request_id: string | null
+  runtime_run_id: string | null
+  status: string
+  error: ChatError | null
+  timestamps: {
+    created_at: string | null
+    submitted_at: string | null
+    started_at: string | null
+    ended_at: string | null
+  }
+  context: {
+    adapter: string | null
+    environment: string | null
+    model: string | null
+    permission_mode: string | null
+    workspace_ref: string | null
+    cli_env_key: string | null
+    cli_session_id: string | null
+  }
+  usage: Usage | null
+  events: TraceEvent[]
 }
 
 type Envelope<T> = { code: string; message: string; data: T; request_id?: string }
@@ -107,8 +156,10 @@ async function request<T>(path: string, init: RequestInit): Promise<T> {
 }
 
 // The server wraps lists in an object: `data.sessions`, never `data` itself.
-export async function listSessions(): Promise<ChatSession[]> {
-  const data = await request<{ sessions: ChatSession[] }>('/sessions', { method: 'GET' })
+// `includeArchived` is exclusive: the archived view lists only archived chats.
+export async function listSessions(includeArchived = false): Promise<ChatSession[]> {
+  const query = includeArchived ? '?include_archived=true' : ''
+  const data = await request<{ sessions: ChatSession[] }>(`/sessions${query}`, { method: 'GET' })
   if (!Array.isArray(data?.sessions)) {
     throw new ChatApiError({ status: 200, code: 'INVALID_RESPONSE', message: '对话列表格式不正确', requestId: null })
   }
@@ -118,8 +169,26 @@ export async function listSessions(): Promise<ChatSession[]> {
 export const createSession = () =>
   request<Pick<ChatSession, 'session_id' | 'title' | 'status'>>('/sessions', { method: 'POST', body: '{}' })
 
+export const renameSession = (sessionId: string, title: string) =>
+  request<ChatSession>(`/sessions/${sessionId}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ title }),
+  })
+
+export const archiveSession = (sessionId: string, archived: boolean) =>
+  request<ChatSession>(`/sessions/${sessionId}/archive`, {
+    method: 'POST',
+    body: JSON.stringify({ archived }),
+  })
+
+export const deleteSession = (sessionId: string) =>
+  request<ChatSession>(`/sessions/${sessionId}`, { method: 'DELETE' })
+
 export const fetchMessages = (sessionId: string, signal?: AbortSignal) =>
   request<MessagesResponse>(`/sessions/${sessionId}/messages`, { method: 'GET', signal })
+
+export const fetchTrace = (sessionId: string, runId: string, signal?: AbortSignal) =>
+  request<RunTrace>(`/sessions/${sessionId}/runs/${runId}/trace`, { method: 'GET', signal })
 
 export const requestStop = (sessionId: string) =>
   request<{ session_id: string; run_id: string | null; accepted: boolean; status: string }>(
@@ -230,6 +299,7 @@ export type StreamEvent = {
   event: StreamEventName | string
   sequence: number | null
   run_id: string | null
+  request_id: string | null
   data: Record<string, unknown>
 }
 
@@ -305,6 +375,7 @@ export async function sendMessage(
       event,
       sequence: typeof payload.sequence === 'number' ? payload.sequence : null,
       run_id: typeof payload.run_id === 'string' ? payload.run_id : null,
+      request_id: typeof payload.request_id === 'string' ? payload.request_id : null,
       data: (payload.data ?? {}) as Record<string, unknown>,
     })
     if (event === 'finished') {

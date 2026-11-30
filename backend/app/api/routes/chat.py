@@ -69,9 +69,48 @@ async def create_session(request: Request) -> Any:
 
 
 @router.get("/sessions")
-async def list_sessions(request: Request) -> Any:
+async def list_sessions(request: Request, include_archived: bool = False) -> Any:
     service = service_for(request)
-    data = {"sessions": await run_in_threadpool(service.list_sessions)}
+    data = {
+        "sessions": await run_in_threadpool(service.list_sessions, include_archived)
+    }
+    return success(request, data)
+
+
+@router.patch("/sessions/{session_id}")
+async def rename_session(
+    request: Request,
+    session_id: str,
+    payload: Annotated[dict[str, Any], Body()],
+) -> Any:
+    service = service_for(request)
+    data = await run_in_threadpool(service.rename, session_id, (payload or {}).get("title"))
+    return success(request, data)
+
+
+@router.post("/sessions/{session_id}/archive")
+async def archive_session(
+    request: Request,
+    session_id: str,
+    payload: Annotated[dict[str, Any], Body()],
+) -> Any:
+    archived = (payload or {}).get("archived")
+    if not isinstance(archived, bool):
+        raise ChatError(
+            422,
+            "VALIDATION_ERROR",
+            "归档参数不正确",
+            {"errors": [{"loc": ["archived"], "type": "boolean"}]},
+        )
+    service = service_for(request)
+    data = await run_in_threadpool(service.archive, session_id, archived)
+    return success(request, data)
+
+
+@router.delete("/sessions/{session_id}")
+async def delete_session(request: Request, session_id: str) -> Any:
+    service = service_for(request)
+    data = await run_in_threadpool(service.delete, session_id)
     return success(request, data)
 
 
@@ -79,6 +118,13 @@ async def list_sessions(request: Request) -> Any:
 async def list_messages(request: Request, session_id: str) -> Any:
     service = service_for(request)
     data = await run_in_threadpool(service.messages, session_id)
+    return success(request, data)
+
+
+@router.get("/sessions/{session_id}/runs/{run_id}/trace")
+async def read_run_trace(request: Request, session_id: str, run_id: str) -> Any:
+    service = service_for(request)
+    data = await run_in_threadpool(service.trace, session_id, run_id)
     return success(request, data)
 
 

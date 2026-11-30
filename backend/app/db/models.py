@@ -72,6 +72,10 @@ class ChatSession(Base):
     cli_launch_state: Mapped[str | None] = mapped_column(String(16), nullable=True)
     created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+    # Soft lifecycle markers, appended by migration 0007. `status` stays a
+    # runtime state and is never overloaded for archive/delete.
+    archived_at: Mapped[datetime | None] = mapped_column(_TIMESTAMP, nullable=True)
+    deleted_at: Mapped[datetime | None] = mapped_column(_TIMESTAMP, nullable=True)
 
 
 class ChatRun(Base):
@@ -100,6 +104,34 @@ class ChatRun(Base):
     submitted_at: Mapped[datetime | None] = mapped_column(_TIMESTAMP, nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(_TIMESTAMP, nullable=True)
     ended_at: Mapped[datetime | None] = mapped_column(_TIMESTAMP, nullable=True)
+    # Request identifier from the HTTP turn that created this run. Appended by
+    # migration 0006, so it stays last in the model column order.
+    request_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+
+class ChatRunEvent(Base):
+    """Normalized trace events of one chat run.
+
+    Only structured metadata is stored: no raw CLI records, tool arguments,
+    tool output or model context text.
+    """
+
+    __tablename__ = "chat_run_events"
+    __table_args__ = (
+        UniqueConstraint("run_id", "sequence", name="uq_chat_run_events_run_sequence"),
+        Index("ix_chat_run_events_run_sequence", "run_id", "sequence"),
+    )
+
+    run_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("chat_runs.id", name="fk_chat_run_events_run"), primary_key=True
+    )
+    sequence: Mapped[int] = mapped_column(Integer, primary_key=True)
+    type: Mapped[str] = mapped_column(String(16), nullable=False)
+    stream: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    error_category: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    final_status: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    trace: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
 
 
 class ChatMessage(Base):

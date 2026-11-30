@@ -16,6 +16,7 @@ class ChatConfig:
     environment: str
     timeout_seconds: float
     model_id: str | None
+    permission_mode: str
     workspace_root: Path
     resume_supported: bool
     cli_env_key: str

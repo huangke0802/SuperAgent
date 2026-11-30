@@ -42,6 +42,8 @@ class ClaudeAdapter(AgentAdapter):
         self._result_error = False
         self._result_usage: Usage | None = None
         self._result_seen = False
+        self._trace_tool_ids: set[str] = set()
+        self._trace_tool_results: set[str] = set()
 
     @property
     def name(self) -> str:
@@ -148,25 +150,46 @@ class ClaudeAdapter(AgentAdapter):
         self.record_raw(json.dumps(record, ensure_ascii=False, separators=(",", ":")))
         kind = record.get("type")
         if kind == "system" and record.get("subtype") == "init":
-            if isinstance(record.get("session_id"), str):
-                self._session_ref = record["session_id"]
-            return []
+            session_ref = self._short(record.get("session_id"), 128)
+            if session_ref:
+                self._session_ref = session_ref
+            trace: dict[str, Any] = {"kind": "system.init"}
+            if session_ref:
+                trace["session_ref"] = session_ref
+            model = self._short(record.get("model"), 120)
+            if model:
+                trace["model"] = model
+            return [ParsedEvent(kind="trace", trace=trace)]
 
-        if kind == "assistant":
+        if kind in {"assistant", "user"}:
             message = record.get("message")
             content = message.get("content") if isinstance(message, dict) else None
-            return self._text_blocks(content)
+            # Only assistant text is reply output; user records may echo the
+            # prompt and must never be displayed as model output.
+            return self._content_blocks(content, record.get("parent_tool_use_id"), kind == "assistant")
 
         if kind == "stream_event":
             event = record.get("event")
-            delta = event.get("delta") if isinstance(event, dict) else None
-            if isinstance(delta, dict) and delta.get("type") == "text_delta":
-                text = delta.get("text")
-                if isinstance(text, str) and text:
-                    sample, _ = truncate_display(text, self.config.output_limit_bytes)
-                    return [
-                        ParsedEvent(kind="output", text=sample, stream="stdout")
-                    ]
+            if not isinstance(event, dict):
+                return []
+            event_type = event.get("type")
+            if event_type == "content_block_start":
+                block = event.get("content_block")
+                if isinstance(block, dict) and block.get("type") == "tool_use":
+                    return self._tool_use_event(block)
+                if isinstance(block, dict) and block.get("type") == "tool_result":
+                    return self._tool_result_event(block)
+            if event_type == "content_block_delta":
+                delta = event.get("delta")
+                if isinstance(delta, dict) and delta.get("type") == "text_delta":
+                    text = delta.get("text")
+                    if isinstance(text, str) and text:
+                        sample, _ = truncate_display(text, self.config.output_limit_bytes)
+                        return [
+                            ParsedEvent(kind="output", text=sample, stream="stdout")
+                        ]
+            # input_json_delta and other partial payloads are intentionally ignored:
+            # raw tool arguments are never persisted or displayed.
             return []
 
         if kind == "result":
@@ -174,8 +197,9 @@ class ClaudeAdapter(AgentAdapter):
             self._result_error = bool(record.get("is_error", False))
             result = record.get("result")
             self._result_text = None if result is None else str(result)
-            if isinstance(record.get("session_id"), str):
-                self._session_ref = record["session_id"]
+            session_ref = self._short(record.get("session_id"), 128)
+            if session_ref:
+                self._session_ref = session_ref
             raw_usage = record.get("usage")
             cost = record.get("total_cost_usd")
             self._result_usage = Usage(
@@ -188,25 +212,131 @@ class ClaudeAdapter(AgentAdapter):
                 cumulative=True,
                 notes="client-side estimate reported by Claude result event",
             )
-            return []
+            trace: dict[str, Any] = {
+                "kind": "result",
+                "is_error": self._result_error,
+            }
+            if session_ref:
+                trace["session_ref"] = session_ref
+            duration = record.get("duration_ms")
+            if isinstance(duration, int) and duration >= 0:
+                trace["duration_ms"] = duration
+            for key, value in (
+                ("input_tokens", self._result_usage.input_tokens),
+                ("output_tokens", self._result_usage.output_tokens),
+                ("cache_read_tokens", self._result_usage.cache_read_tokens),
+                ("cache_write_tokens", self._result_usage.cache_write_tokens),
+            ):
+                if value is not None:
+                    trace[key] = value
+            return [ParsedEvent(kind="trace", trace=trace)]
 
         self.unknown_event(kind, self._run_id)
         return []
 
-    def _text_blocks(self, content: object) -> list[ParsedEvent]:
+    def _content_blocks(
+        self, content: object, parent: object = None, include_text: bool = True
+    ) -> list[ParsedEvent]:
         if not isinstance(content, list):
             return []
         events: list[ParsedEvent] = []
         for block in content:
-            if not isinstance(block, dict) or block.get("type") != "text":
+            if not isinstance(block, dict):
                 continue
-            text = block.get("text")
-            if isinstance(text, str) and text:
-                sample, _ = truncate_display(text, self.config.output_limit_bytes)
-                events.append(
-                    ParsedEvent(kind="output", text=sample, stream="stdout")
-                )
+            block_type = block.get("type")
+            if block_type == "text" and include_text:
+                text = block.get("text")
+                if isinstance(text, str) and text:
+                    sample, _ = truncate_display(text, self.config.output_limit_bytes)
+                    events.append(
+                        ParsedEvent(kind="output", text=sample, stream="stdout")
+                    )
+            elif block_type == "tool_use":
+                events.extend(self._tool_use_event(block, parent))
+            elif block_type == "tool_result":
+                events.extend(self._tool_result_event(block))
         return events
+
+    def _tool_use_event(self, block: dict[str, Any], parent: object = None) -> list[ParsedEvent]:
+        tool_id = self._short(block.get("id"), 128)
+        if not tool_id or tool_id in self._trace_tool_ids:
+            return []
+        self._trace_tool_ids.add(tool_id)
+        trace: dict[str, Any] = {
+            "kind": "tool_use",
+            "tool_id": tool_id,
+            "tool_phase": "request",
+        }
+        tool_name = self._short(block.get("name"), 120)
+        if tool_name:
+            trace["tool_name"] = tool_name
+        parent_id = self._short(parent, 128)
+        if parent_id:
+            trace["parent_tool_use_id"] = parent_id
+        keys, size = self._input_shape(block.get("input"))
+        if keys:
+            trace["input_keys"] = keys
+        trace["input_bytes"] = size
+        return [ParsedEvent(kind="trace", trace=trace)]
+
+    def _tool_result_event(self, block: dict[str, Any]) -> list[ParsedEvent]:
+        tool_id = self._short(
+            block.get("tool_use_id") or block.get("tool_call_id"), 128
+        )
+        if not tool_id or tool_id in self._trace_tool_results:
+            return []
+        self._trace_tool_results.add(tool_id)
+        content = block.get("content")
+        if isinstance(content, list):
+            size = sum(self._encoded_size(item) for item in content)
+            content_types = sorted(
+                {
+                    str(item.get("type"))
+                    for item in content
+                    if isinstance(item, dict) and isinstance(item.get("type"), str)
+                }
+            )[:8]
+        else:
+            size = self._encoded_size(content)
+            content_types = []
+        trace: dict[str, Any] = {
+            "kind": "tool_result",
+            "call_tool_id": tool_id,
+            "tool_phase": "result",
+            "output_bytes": size,
+            "is_error": bool(block.get("is_error", False)),
+        }
+        if content_types:
+            trace["content_types"] = content_types
+        return [ParsedEvent(kind="trace", trace=trace)]
+
+    def _input_shape(self, value: object) -> tuple[list[str], int]:
+        if not isinstance(value, dict):
+            return [], self._encoded_size(value)
+        keys = [
+            key[:64]
+            for key in value
+            if isinstance(key, str)
+        ][:12]
+        return keys, self._encoded_size(value)
+
+    @staticmethod
+    def _encoded_size(value: object) -> int:
+        if value is None:
+            return 0
+        try:
+            return len(
+                json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            )
+        except (TypeError, ValueError):
+            return 0
+
+    @staticmethod
+    def _short(value: object, limit: int) -> str | None:
+        if not isinstance(value, str):
+            return None
+        text = value.strip()
+        return text[:limit] if text else None
 
     @staticmethod
     def _token(value: object, key: str) -> int | None:

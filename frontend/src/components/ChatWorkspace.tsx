@@ -1,17 +1,23 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import type { KeyboardEvent } from 'react'
+import type { KeyboardEvent as ReactKeyboardEvent } from 'react'
 import {
   describeError,
   type ChatError,
   type ChatMessage,
   type ChatSession,
   type MessagesResponse,
+  type RunTrace,
   type SessionStatus,
+  type TraceEvent,
   type StreamOutcome,
   type Usage,
+  archiveSession,
   createSession,
+  deleteSession,
   fetchMessages,
+  fetchTrace,
   listSessions,
+  renameSession,
   requestStop,
   sendMessage,
 } from '../api/chat'
@@ -20,6 +26,8 @@ import { ServiceStatus } from './ServiceStatus'
 type Notice = { tone: 'error' | 'info'; text: string }
 
 type Phase = 'sending' | 'streaming' | 'stopping'
+
+type SessionScope = 'active' | 'archived'
 
 /** One send as it is on screen, until history has the final reply. */
 type Pending = {
@@ -166,6 +174,13 @@ export function ChatWorkspace({
   const [sending, setSending] = useState(false)
   const [settling, setSettling] = useState(false)
   const [stopping, setStopping] = useState(false)
+  const [traceTarget, setTraceTarget] = useState<{ sessionId: string; runId: string } | null>(null)
+  const [sessionScope, setSessionScope] = useState<SessionScope>('active')
+  const [menuSessionId, setMenuSessionId] = useState<string | null>(null)
+  const [renamingId, setRenamingId] = useState<string | null>(null)
+  const [renameDraft, setRenameDraft] = useState('')
+  const [deleteTarget, setDeleteTarget] = useState<ChatSession | null>(null)
+  const [busySessionId, setBusySessionId] = useState<string | null>(null)
 
   const streamRef = useRef<AbortController | null>(null)
   const pendingKey = useRef(0)
@@ -183,13 +198,16 @@ export function ChatWorkspace({
     streamRef.current = null
   }, [])
 
-  const refreshSessions = useCallback(async () => {
-    try {
-      setSessions(await listSessions())
-    } catch (error) {
-      setNotice({ tone: 'error', text: `无法加载对话列表：${describeError(error)}` })
-    }
-  }, [])
+  const refreshSessions = useCallback(
+    async (scope: SessionScope = sessionScope) => {
+      try {
+        setSessions(await listSessions(scope === 'archived'))
+      } catch (error) {
+        setNotice({ tone: 'error', text: `无法加载对话列表：${describeError(error)}` })
+      }
+    },
+    [sessionScope],
+  )
 
   const loadHistory = useCallback(async (id: string): Promise<MessagesResponse | null> => {
     const request = ++historyRequest.current
@@ -242,6 +260,10 @@ export function ChatWorkspace({
     setStopping(false)
     setSettling(false)
     setNotice(null)
+    setTraceTarget(null)
+    setMenuSessionId(null)
+    setRenamingId(null)
+    setDeleteTarget(null)
   }, [stopStream])
 
   const selectSession = useCallback(
@@ -261,6 +283,122 @@ export function ChatWorkspace({
     setHistory(null)
     setHistoryFailed(false)
   }, [reset])
+
+  const switchSessionScope = useCallback(
+    (scope: SessionScope) => {
+      if (scope === sessionScope) return
+      const view = ++viewRequest.current
+      stopStream()
+      setPending(null)
+      setStopping(false)
+      setSettling(false)
+      setNotice(null)
+      setTraceTarget(null)
+      setMenuSessionId(null)
+      setRenamingId(null)
+      setDeleteTarget(null)
+      setSessionScope(scope)
+      setSessions(null)
+      setSessionId(null)
+      setHistory(null)
+      setHistoryFailed(false)
+      void (async () => {
+        try {
+          const list = await listSessions(scope === 'archived')
+          if (viewRequest.current === view) setSessions(list)
+        } catch (error) {
+          if (viewRequest.current === view) {
+            setNotice({ tone: 'error', text: `无法加载对话列表：${describeError(error)}` })
+          }
+        }
+      })()
+    },
+    [sessionScope, stopStream],
+  )
+
+  useEffect(() => {
+    if (!menuSessionId) return
+    const onPointerDown = (event: MouseEvent) => {
+      if (event.target instanceof Element && event.target.closest('[data-session-menu]')) return
+      setMenuSessionId(null)
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setMenuSessionId(null)
+    }
+    document.addEventListener('mousedown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [menuSessionId])
+
+  const beginRename = useCallback((session: ChatSession) => {
+    setMenuSessionId(null)
+    setRenamingId(session.session_id)
+    setRenameDraft(session.title)
+  }, [])
+
+  const saveRename = useCallback(
+    async (session: ChatSession) => {
+      const title = renameDraft.trim()
+      if (!title) {
+        setNotice({ tone: 'error', text: '标题不能为空。' })
+        return
+      }
+      setBusySessionId(session.session_id)
+      try {
+        const updated = await renameSession(session.session_id, title)
+        setSessions((list) =>
+          list?.map((item) => (item.session_id === updated.session_id ? updated : item)) ?? list,
+        )
+        setRenamingId(null)
+      } catch (error) {
+        setNotice({ tone: 'error', text: `重命名失败：${describeError(error)}` })
+      } finally {
+        setBusySessionId(null)
+      }
+    },
+    [renameDraft],
+  )
+
+  const changeArchive = useCallback(
+    async (session: ChatSession, archived: boolean) => {
+      setMenuSessionId(null)
+      setBusySessionId(session.session_id)
+      try {
+        await archiveSession(session.session_id, archived)
+        if (archived && sessionId === session.session_id) startNewChat()
+        await refreshSessions()
+        setNotice({
+          tone: 'info',
+          text: archived ? '对话已归档，可在「已归档」中恢复。' : '对话已恢复到进行列表。',
+        })
+      } catch (error) {
+        setNotice({ tone: 'error', text: `${archived ? '归档' : '恢复'}失败：${describeError(error)}` })
+      } finally {
+        setBusySessionId(null)
+      }
+    },
+    [refreshSessions, sessionId, startNewChat],
+  )
+
+  const confirmDelete = useCallback(async () => {
+    if (!deleteTarget) return
+    const target = deleteTarget
+    setBusySessionId(target.session_id)
+    try {
+      await deleteSession(target.session_id)
+      setDeleteTarget(null)
+      if (sessionId === target.session_id) startNewChat()
+      await refreshSessions()
+      setNotice({ tone: 'info', text: '对话已删除。' })
+    } catch (error) {
+      setNotice({ tone: 'error', text: `删除失败：${describeError(error)}` })
+    } finally {
+      setBusySessionId(null)
+    }
+  }, [deleteTarget, refreshSessions, sessionId, startNewChat])
 
   const patchPending = useCallback((key: number, patch: Partial<Pending> | ((value: Pending) => Partial<Pending>)) => {
     setPending((value) => {
@@ -441,7 +579,10 @@ export function ChatWorkspace({
     }
   }, [loadHistory, patchPending, pending, sessionId])
 
-  const blocked = history?.status === 'blocked' || history?.status === 'save_failed'
+  const archived =
+    sessionId != null &&
+    sessions?.some((item) => item.session_id === sessionId && item.archived_at) === true
+  const blocked = history?.status === 'blocked' || history?.status === 'save_failed' || archived
   const generating = pending?.live === true
   const backgroundRunning =
     sessionId != null && history?.status === 'running' && !generating && !settling
@@ -458,7 +599,7 @@ export function ChatWorkspace({
     if (node && stickToBottom.current) node.scrollTop = node.scrollHeight
   }, [rows, sessionId])
 
-  const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+  const onKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
     // Enter sends; Shift+Enter is a new line; an input method's Enter confirms candidates.
     if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
       event.preventDefault()
@@ -467,6 +608,14 @@ export function ChatWorkspace({
   }
 
   const reload = () => sessionId && void loadHistory(sessionId)
+
+  const openTrace = useCallback(
+    (runId: string) => {
+      if (!sessionId) return
+      setTraceTarget({ sessionId, runId })
+    },
+    [sessionId],
+  )
 
   return (
     <>
@@ -477,32 +626,194 @@ export function ChatWorkspace({
             <span className="thread__name">SuperAgent</span>
             <span className="thread__shared">默认 Agent</span>
           </li>
-          <li className="thread-group" aria-hidden="true">
-            对话
-            <span className="thread-group__count">{sessions?.length ?? 0}</span>
+          <li className="thread-group thread-group--sessions">
+            <span>对话</span>
+            <div className="cv-segmented chat-session-scope" role="group" aria-label="对话列表范围">
+              <button
+                type="button"
+                className={`cv-segmented__item${sessionScope === 'active' ? ' cv-segmented__item--active' : ''}`}
+                aria-pressed={sessionScope === 'active'}
+                onClick={() => switchSessionScope('active')}
+              >
+                进行
+              </button>
+              <button
+                type="button"
+                className={`cv-segmented__item${sessionScope === 'archived' ? ' cv-segmented__item--active' : ''}`}
+                aria-pressed={sessionScope === 'archived'}
+                onClick={() => switchSessionScope('archived')}
+              >
+                已归档
+              </button>
+            </div>
           </li>
           {sessions?.map((item) => {
             const active = item.session_id === sessionId
+            const menuOpen = menuSessionId === item.session_id
+            const renaming = renamingId === item.session_id
+            const running = item.status === 'running'
             return (
-              <li key={item.session_id}>
-                <button
-                  type="button"
-                  className={`thread chat-session${active ? ' is-active' : ''}`}
-                  aria-current={active ? 'true' : undefined}
-                  onClick={() => selectSession(item.session_id)}
-                >
-                  <span className="demo-thread-label">
-                    <span className="thread__name">{item.title}</span>
-                    <span className="chat-session-state">{sessionLabel(item)}</span>
-                  </span>
-                </button>
+              <li
+                className={`chat-session-row${active ? ' is-active' : ''}${menuOpen ? ' has-menu' : ''}${renaming ? ' is-renaming' : ''}`}
+                key={item.session_id}
+                data-session-menu
+              >
+                {renaming ? (
+                  <form
+                    className="chat-session__rename"
+                    onSubmit={(event) => {
+                      event.preventDefault()
+                      void saveRename(item)
+                    }}
+                  >
+                    <span className="cv-field__control">
+                      <input
+                        className="cv-input"
+                        autoFocus
+                        maxLength={120}
+                        value={renameDraft}
+                        aria-label="对话标题"
+                        onChange={(event) => setRenameDraft(event.target.value)}
+                        onKeyDown={(event) => {
+                          if (event.key === 'Escape') {
+                            event.preventDefault()
+                            setRenamingId(null)
+                          }
+                        }}
+                      />
+                      <button
+                        className="cv-icon-button"
+                        type="submit"
+                        aria-label="保存标题"
+                        title="保存标题"
+                        disabled={busySessionId === item.session_id}
+                      >
+                        <svg
+                          aria-hidden="true"
+                          width="16"
+                          height="16"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="2"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        >
+                          <path d="M5 12l4 4L19 6" />
+                        </svg>
+                      </button>
+                      <button
+                        className="cv-icon-button"
+                        type="button"
+                        aria-label="取消重命名"
+                        title="取消重命名"
+                        onClick={() => setRenamingId(null)}
+                      >
+                        <svg
+                          aria-hidden="true"
+                          width="16"
+                          height="16"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="2"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        >
+                          <path d="M6 6l12 12M18 6L6 18" />
+                        </svg>
+                      </button>
+                    </span>
+                  </form>
+                ) : (
+                  <button
+                    type="button"
+                    className={`thread chat-session${active ? ' is-active' : ''}`}
+                    aria-current={active ? 'true' : undefined}
+                    onClick={() => selectSession(item.session_id)}
+                  >
+                    <span className="demo-thread-label">
+                      <span className="thread__name">{item.title}</span>
+                      <span className="chat-session-state">{sessionLabel(item)}</span>
+                    </span>
+                  </button>
+                )}
+                <div className="chat-session__actions">
+                  <button
+                    className={`cv-icon-button chat-session__more${menuOpen ? ' is-open' : ''}`}
+                    type="button"
+                    aria-label={`更多操作：${item.title}`}
+                    title="更多操作"
+                    aria-haspopup="menu"
+                    aria-expanded={menuOpen}
+                    disabled={busySessionId === item.session_id}
+                    onClick={() => setMenuSessionId(menuOpen ? null : item.session_id)}
+                  >
+                    <svg aria-hidden="true" width="18" height="6" viewBox="0 0 24 6">
+                      <circle cx="3" cy="3" r="1.7" fill="currentColor" />
+                      <circle cx="9" cy="3" r="1.7" fill="currentColor" />
+                      <circle cx="15" cy="3" r="1.7" fill="currentColor" />
+                      <circle cx="21" cy="3" r="1.7" fill="currentColor" />
+                    </svg>
+                  </button>
+                  {menuOpen && (
+                    <div
+                      className="cv-menu chat-session__menu"
+                      role="menu"
+                      aria-label={`${item.title} 操作`}
+                    >
+                      <button
+                        className="cv-menu-item"
+                        type="button"
+                        role="menuitem"
+                        onClick={() => beginRename(item)}
+                      >
+                        重命名
+                      </button>
+                      <button
+                        className="cv-menu-item"
+                        type="button"
+                        role="menuitem"
+                        disabled={running}
+                        onClick={() =>
+                          void changeArchive(item, sessionScope === 'archived' ? false : true)
+                        }
+                      >
+                        {sessionScope === 'archived' ? '取消归档' : '归档'}
+                      </button>
+                      <button
+                        className="cv-menu-item chat-session__menu-item--danger"
+                        type="button"
+                        role="menuitem"
+                        disabled={running}
+                        onClick={() => {
+                          setDeleteTarget(item)
+                          setMenuSessionId(null)
+                        }}
+                      >
+                        删除
+                      </button>
+                    </div>
+                  )}
+                </div>
               </li>
             )
           })}
           {sessions === null && <li className="thread-empty">正在加载对话…</li>}
-          {sessions?.length === 0 && <li className="thread-empty">还没有对话，发一条消息开始</li>}
+          {sessions?.length === 0 && (
+            <li className="thread-empty">
+              {sessionScope === 'archived' ? '还没有归档的对话' : '还没有对话，发一条消息开始'}
+            </li>
+          )}
         </ul>
-        <button className="new-chat" type="button" onClick={startNewChat}>
+        <button
+          className="new-chat"
+          type="button"
+          onClick={() => {
+            if (sessionScope === 'archived') switchSessionScope('active')
+            else startNewChat()
+          }}
+        >
           ＋ 新建对话
         </button>
       </section>
@@ -589,7 +900,13 @@ export function ChatWorkspace({
               <p>消息会交给默认 Agent 执行，回复实时显示。当前使用测试 CLI，返回的是测试数据；资料上传与 Agent 选择后续实现。</p>
             </div>
           ) : (
-            rows.map((row) => <MessageRow key={row.kind === 'history' ? row.message.message_id : `pending-${row.pending.key}`} row={row} />)
+            rows.map((row) => (
+              <MessageRow
+                key={row.kind === 'history' ? row.message.message_id : `pending-${row.pending.key}`}
+                row={row}
+                onOpenTrace={openTrace}
+              />
+            ))
           )}
         </div>
 
@@ -606,14 +923,24 @@ export function ChatWorkspace({
             rows={2}
             value={draft}
             disabled={blocked}
-            placeholder={blocked ? '这个对话已暂停发送，请新建对话' : '描述你想完成的工作'}
+            placeholder={
+              archived
+                ? '已归档对话，取消归档后可继续发送'
+                : blocked
+                  ? '这个对话已暂停发送，请新建对话'
+                  : '描述你想完成的工作'
+            }
             aria-label="消息内容"
             onChange={(event) => setDraft(event.target.value)}
             onKeyDown={onKeyDown}
           />
           <div className="composer__row">
             <span className="composer__hint">
-              {generating ? '生成中 · Enter 换行，点击按钮停止' : 'Enter 发送 · Shift+Enter 换行'}
+              {archived
+                ? '已归档 · 取消归档后可继续发送'
+                : generating
+                  ? '生成中 · Enter 换行，点击按钮停止'
+                  : 'Enter 发送 · Shift+Enter 换行'}
             </span>
             <div className="composer__actions">
               {onCreateTask && draft.trim() && !generating && (
@@ -679,11 +1006,68 @@ export function ChatWorkspace({
           <p className="demo-muted">Skill 与工具管理尚未实现。</p>
         </section>
       </aside>
+
+      {traceTarget && (
+        <TracePanel
+          sessionId={traceTarget.sessionId}
+          runId={traceTarget.runId}
+          onClose={() => setTraceTarget(null)}
+        />
+      )}
+
+      {deleteTarget && (
+        <div
+          className="cv-dialog__overlay"
+          role="presentation"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) setDeleteTarget(null)
+          }}
+        >
+          <div
+            className="cv-dialog cv-dialog--sm"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="delete-session-title"
+          >
+            <div className="cv-dialog__header">
+              <h2 className="cv-dialog__title" id="delete-session-title">
+                删除对话
+              </h2>
+              <p className="cv-dialog__description">
+                删除后「{deleteTarget.title}」会从列表消失。此操作不可在界面上撤销。
+              </p>
+            </div>
+            <div className="cv-dialog__footer">
+              <button
+                className="cv-button cv-button--sm cv-button--ghost"
+                type="button"
+                onClick={() => setDeleteTarget(null)}
+              >
+                取消
+              </button>
+              <button
+                className="cv-button cv-button--sm cv-button--danger"
+                type="button"
+                disabled={busySessionId === deleteTarget.session_id}
+                onClick={() => void confirmDelete()}
+              >
+                删除
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </>
   )
 }
 
-function MessageRow({ row }: { row: Row }) {
+function MessageRow({
+  row,
+  onOpenTrace,
+}: {
+  row: Row
+  onOpenTrace: (runId: string) => void
+}) {
   if (row.kind === 'history') {
     const message = row.message
     if (message.role === 'user') {
@@ -701,6 +1085,8 @@ function MessageRow({ row }: { row: Row }) {
         error={message.error}
         usage={message.usage}
         time={formatTime(message.created_at)}
+        runId={message.run_id}
+        onOpenTrace={onOpenTrace}
       />
     )
   }
@@ -720,6 +1106,8 @@ function MessageRow({ row }: { row: Row }) {
         usage={pending.usage ?? persisted?.usage ?? null}
         unsaved={pending.unsaved}
         disconnected={!pending.live && !final && persisted != null}
+        runId={pending.runId}
+        onOpenTrace={onOpenTrace}
       />
     </>
   )
@@ -734,6 +1122,8 @@ function AssistantBubble({
   time,
   unsaved = false,
   disconnected = false,
+  runId,
+  onOpenTrace,
 }: {
   text: string
   status: string | null
@@ -743,6 +1133,8 @@ function AssistantBubble({
   time?: string
   unsaved?: boolean
   disconnected?: boolean
+  runId?: string | null
+  onOpenTrace?: (runId: string) => void
 }) {
   const live = status != null && LIVE.has(status)
   const waiting = status === 'sending' ? '正在提交…' : status === 'stopping' ? '正在停止…' : '正在思考…'
@@ -797,7 +1189,280 @@ function AssistantBubble({
             {time && <span className="cv-mono">{time}</span>}
           </div>
         )}
+        {runId && onOpenTrace && (
+          <div className="chat-meta chat-meta--actions">
+            <button
+              className="cv-button cv-button--sm cv-button--ghost"
+              type="button"
+              onClick={() => onOpenTrace(runId)}
+            >
+              查看 Trace
+            </button>
+          </div>
+        )}
       </div>
     </div>
+  )
+}
+
+const TRACE_STATUS_TONE: Record<string, string> = {
+  pending: 'cv-status--info',
+  running: 'cv-status--info cv-status--processing',
+  succeeded: 'cv-status--success',
+  failed: 'cv-status--danger',
+  cancelled: 'cv-status--warning',
+  timed_out: 'cv-status--warning',
+}
+
+const TRACE_STATUS_LABEL: Record<string, string> = {
+  pending: '待运行',
+  running: '运行中',
+  succeeded: '成功',
+  failed: '失败',
+  cancelled: '已停止',
+  timed_out: '超时',
+}
+
+const TRACE_EVENT_LABEL: Record<string, string> = {
+  'system.init': 'CLI 初始化',
+  tool_use: '工具调用',
+  tool_result: '工具结果',
+  result: '运行结果',
+  output: '输出分片',
+  usage: '用量上报',
+  'runtime.started': '运行开始',
+  'runtime.error': '运行错误',
+  'runtime.finished': '运行结束',
+}
+
+function asText(value: unknown): string | null {
+  if (typeof value === 'string' && value) return value
+  if (typeof value === 'number') return String(value)
+  return null
+}
+
+function formatStamp(value: string | null): string {
+  if (!value) return '—'
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString()
+}
+
+function traceEventLabel(event: TraceEvent): string {
+  return TRACE_EVENT_LABEL[event.kind ?? event.type] ?? event.type
+}
+
+function traceEventTone(event: TraceEvent): string {
+  const kind = event.kind ?? event.type
+  if (kind === 'runtime.error' || event.is_error || event.error_category) return 'danger'
+  if (kind === 'runtime.finished' || kind === 'result') return 'success'
+  if (kind === 'tool_use' || kind === 'tool_result') return 'primary'
+  if (kind === 'usage' || kind === 'output' || kind === 'runtime.started') return 'info'
+  return 'warning'
+}
+
+function TraceMeta({
+  label,
+  value,
+  mono = false,
+}: {
+  label: string
+  value: string | null | undefined
+  mono?: boolean
+}) {
+  return (
+    <div className="trace-panel__meta-row">
+      <span>{label}</span>
+      <span className={mono ? 'cv-mono' : undefined}>{value || '—'}</span>
+    </div>
+  )
+}
+
+function TracePanel({
+  sessionId,
+  runId,
+  onClose,
+}: {
+  sessionId: string
+  runId: string
+  onClose: () => void
+}) {
+  const [trace, setTrace] = useState<RunTrace | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState<string | null>(null)
+
+  useEffect(() => {
+    const controller = new AbortController()
+    let alive = true
+    setLoading(true)
+    setError(null)
+    setTrace(null)
+    void (async () => {
+      try {
+        const data = await fetchTrace(sessionId, runId, controller.signal)
+        if (alive) setTrace(data)
+      } catch (failure) {
+        if (alive && !controller.signal.aborted) setError(describeError(failure))
+      } finally {
+        if (alive) setLoading(false)
+      }
+    })()
+    return () => {
+      alive = false
+      controller.abort()
+    }
+  }, [sessionId, runId])
+
+  const events = trace?.events ?? []
+  const toolCalls = events.filter((event) => event.kind === 'tool_use')
+  const results = new Map<string, TraceEvent>()
+  for (const event of events) {
+    if (event.kind !== 'tool_result') continue
+    const id = asText(event.call_tool_id)
+    if (id && !results.has(id)) results.set(id, event)
+  }
+  const usage = trace?.usage ? usageLines(trace.usage) : []
+  const tone = TRACE_STATUS_TONE[trace?.status ?? ''] ?? 'cv-status--info'
+
+  return (
+    <aside className="trace-panel" role="dialog" aria-label="调用路径 Trace">
+      <header className="trace-panel__header">
+        <div className="trace-panel__heading">
+          <h2>调用路径 Trace</h2>
+          <span className="cv-mono trace-panel__run-id">{runId}</span>
+        </div>
+        <button
+          className="cv-icon-button"
+          type="button"
+          aria-label="关闭 Trace"
+          title="关闭 Trace"
+          onClick={onClose}
+        >
+          <svg
+            aria-hidden="true"
+            width="18"
+            height="18"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.8"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          >
+            <path d="M6 6l12 12M18 6L6 18" />
+          </svg>
+        </button>
+      </header>
+
+      <div className="trace-panel__body cv-scrollbar-thin">
+        {loading && <p className="trace-panel__hint">正在加载 Trace…</p>}
+        {error && <p className="trace-panel__notice">无法加载 Trace：{error}</p>}
+        {trace && (
+          <>
+            <section className="trace-panel__section">
+              <h3>运行信息</h3>
+              <span className={`cv-status ${tone}`} role="status">
+                <span className="cv-status__dot" aria-hidden="true" />
+                <span className="cv-status__label">
+                  {TRACE_STATUS_LABEL[trace.status] ?? trace.status}
+                </span>
+              </span>
+              {trace.error && (
+                <p className="trace-panel__notice">
+                  {trace.error.message} [{trace.error.code}]
+                </p>
+              )}
+              <div className="trace-panel__meta">
+                <TraceMeta label="请求标识" value={trace.request_id} mono />
+                <TraceMeta label="运行标识" value={trace.run_id} mono />
+                <TraceMeta label="Runtime 运行标识" value={trace.runtime_run_id} mono />
+                <TraceMeta label="CLI 会话标识" value={trace.context.cli_session_id} mono />
+                <TraceMeta label="适配器" value={trace.context.adapter} />
+                <TraceMeta label="执行环境" value={trace.context.environment} />
+                <TraceMeta label="模型" value={trace.context.model} mono />
+                <TraceMeta label="权限模式" value={trace.context.permission_mode} mono />
+                <TraceMeta label="工作区" value={trace.context.workspace_ref} mono />
+                <TraceMeta label="提交时间" value={formatStamp(trace.timestamps.submitted_at)} mono />
+                <TraceMeta label="开始时间" value={formatStamp(trace.timestamps.started_at)} mono />
+                <TraceMeta label="结束时间" value={formatStamp(trace.timestamps.ended_at)} mono />
+              </div>
+            </section>
+
+            <section className="trace-panel__section">
+              <h3>工具调用</h3>
+              {toolCalls.length === 0 ? (
+                <p className="trace-panel__hint">本次运行未上报工具调用。</p>
+              ) : (
+                <ul className="trace-panel__tools">
+                  {toolCalls.map((call) => {
+                    const id = asText(call.tool_id) ?? asText(call.call_tool_id) ?? ''
+                    const result = results.get(id)
+                    return (
+                      <li className="trace-panel__tool" key={`${call.sequence}-${id}`}>
+                        <div className="trace-panel__tool-head">
+                          <strong>{asText(call.tool_name) ?? '未知工具'}</strong>
+                          <span className="cv-mono">{id || '—'}</span>
+                        </div>
+                        <div className="trace-panel__tool-detail">
+                          <span>阶段 {asText(call.tool_phase) ?? 'request'}</span>
+                          <span>
+                            输入字段 {call.input_keys?.length ? call.input_keys.join(', ') : '未上报'}
+                          </span>
+                          <span>输入 {call.input_bytes ?? 0} B</span>
+                          {result ? (
+                            <span>
+                              输出 {result.output_bytes ?? 0} B
+                              {result.is_error ? ' · 报告错误' : ''}
+                            </span>
+                          ) : (
+                            <span>结果未上报</span>
+                          )}
+                        </div>
+                      </li>
+                    )
+                  })}
+                </ul>
+              )}
+            </section>
+
+            {usage.length > 0 && (
+              <section className="trace-panel__section">
+                <h3>用量</h3>
+                <div className="trace-panel__usage">
+                  {usage.map((line) => (
+                    <div key={line.label}>
+                      <span>{line.label}</span>
+                      <span className="cv-mono">
+                        {line.value ?? line.note ?? '未提供'}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            )}
+
+            <section className="trace-panel__section">
+              <h3>时间线</h3>
+              {events.length === 0 ? (
+                <p className="trace-panel__hint">本次运行没有时间线事件。</p>
+              ) : (
+                <ol className="trace-graph cv-scrollbar-thin" aria-label="运行时间线">
+                  {events.map((event) => (
+                    <li
+                      key={`${event.sequence}-${event.type}`}
+                      className={`trace-graph__node trace-graph__node--${traceEventTone(event)}`}
+                      aria-label={traceEventLabel(event)}
+                    />
+                  ))}
+                </ol>
+              )}
+            </section>
+
+            <p className="trace-panel__hint">
+              仅记录结构化运行元数据；工具原始输入、输出和模型上下文正文不会保存或展示。
+            </p>
+          </>
+        )}
+      </div>
+    </aside>
   )
 }

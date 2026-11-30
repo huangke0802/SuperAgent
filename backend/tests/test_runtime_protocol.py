@@ -68,6 +68,76 @@ def test_claude_fixture_maps_success_text_usage_and_session() -> None:
     assert all(event.kind != "error" for event in events)
 
 
+def test_claude_tool_events_are_redacted_trace_metadata() -> None:
+    adapter = ClaudeAdapter(config_with())
+    records = [
+        {
+            "type": "system",
+            "subtype": "init",
+            "session_id": "session-1",
+            "model": "model-1",
+        },
+        {
+            "type": "assistant",
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "toolu-1",
+                        "name": "Read",
+                        "input": {"file_path": "/secret/path", "note": "sensitive value"},
+                    }
+                ]
+            },
+            "parent_tool_use_id": None,
+        },
+        {
+            "type": "user",
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu-1",
+                        "content": [{"type": "text", "text": "secret tool output"}],
+                        "is_error": False,
+                    }
+                ]
+            },
+        },
+        {
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "result": "done",
+            "session_id": "session-1",
+            "usage": {"input_tokens": 10, "output_tokens": 2},
+        },
+    ]
+    payload = ("\n".join(json.dumps(record) for record in records) + "\n").encode("utf-8")
+    events = feed_chunks(adapter, payload, size=7)
+    assert [event.text for event in events if event.kind == "output"] == []
+    traces = [event.trace for event in events if event.kind == "trace"]
+    assert [trace["kind"] for trace in traces] == [
+        "system.init",
+        "tool_use",
+        "tool_result",
+        "result",
+    ]
+    assert traces[0]["session_ref"] == "session-1"
+    assert traces[0]["model"] == "model-1"
+    assert traces[1]["tool_id"] == "toolu-1"
+    assert traces[1]["tool_name"] == "Read"
+    assert set(traces[1]["input_keys"]) == {"file_path", "note"}
+    assert traces[2]["call_tool_id"] == "toolu-1"
+    assert traces[2]["output_bytes"] > 0
+    assert "content" not in traces[2]
+    serialized = json.dumps(traces)
+    assert "/secret/path" not in serialized
+    assert "sensitive value" not in serialized
+    assert "secret tool output" not in serialized
+    assert adapter.finish(0).kind == "result"
+
+
 def test_claude_is_error_fails_even_with_zero_exit() -> None:
     adapter = ClaudeAdapter(config_with())
     data = (
