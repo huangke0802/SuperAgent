@@ -195,7 +195,7 @@ function SchedulePreview({ points, timezone }: { points: PreviewPoint[]; timezon
     <div className="automations__preview">
       <span className="cv-field__label">未来触发时间（最多 3 个）</span>
       <span className="cv-field__helper">
-        时区 <span className="cv-mono">{timezone}</span>；UTC 与本地时间均由服务端计算。
+        时区 <span className="cv-mono">{timezone}</span>；UTC 与本地时间均由服务端计算。夏令时跳过的当地分钟不触发，回拨出现的当地分钟分别处理。
       </span>
       {points.length === 0 ? (
         <span className="cv-field__helper">当前没有可预览的未来时间。</span>

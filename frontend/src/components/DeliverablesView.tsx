@@ -55,8 +55,7 @@ export function DeliverablesView({ onOpenTask }: { onOpenTask: (taskId: string) 
       {rows.length === 0 && !error && (
         <p className="demo-muted">还没有登记的文件。任务运行结束后，结果目录里的真实文件才会出现在这里。</p>
       )}
-      <div className="tasks__grid">
-        <div className="cv-table-wrap">
+      <div className="cv-table-wrap cv-scrollbar-thin">
           <table className="cv-table">
             <thead>
               <tr>
@@ -89,7 +88,6 @@ export function DeliverablesView({ onOpenTask }: { onOpenTask: (taskId: string) 
               )}
             </tbody>
           </table>
-        </div>
       </div>
     </section>
   )

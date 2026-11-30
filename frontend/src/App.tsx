@@ -139,11 +139,11 @@ export default function App() {
           <span className="demo-muted">教学版 · 无需登录</span>
         </div>
       </header>
-      <div className="demo-note">
-        <span>第九课 · 自动化调度、补跑与重叠处理；对话与任务均使用测试 CLI</span>
-        <span>管理入口仍保留布局</span>
-      </div>
-      <div className={`layout ${view === 'admin' ? 'layout--admin' : ''}`}>
+      <div
+        className={`layout ${
+          view === 'admin' ? 'layout--admin' : view === 'workspace' ? '' : 'layout--wide'
+        }`}
+      >
         {view === 'workspace' && <ChatWorkspace onCreateTask={createTaskFromChat} />}
         {view === 'tasks' && (
           <TasksView

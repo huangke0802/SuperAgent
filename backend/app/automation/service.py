@@ -456,7 +456,9 @@ class AutomationService:
                     raise AutomationError(
                         409, "TIME_REQUIRED", "一次性计划需先设置新的未来时间"
                     )
-            elif next_run_at is None or next_run_at <= now:
+            else:
+                # Enabling a recurring plan always advances from the enable moment;
+                # it never resumes a point from before the pause.
                 next_run_at = validate_rule(self._rule_of(row), now)
             row.enabled = True
             row.next_run_at = next_run_at

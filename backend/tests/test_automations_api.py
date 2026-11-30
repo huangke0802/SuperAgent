@@ -112,8 +112,10 @@ def test_create_preview_enable_disable_and_validation(chat_env, monkeypatch) -> 
     again = client.post(f"{BASE}/{created['automation_id']}/disable", json={})
     assert again.json()["data"]["revision"] == 2
 
+    clock.current = datetime(2026, 1, 1, 10, 0)
     enabled = client.post(f"{BASE}/{created['automation_id']}/enable", json={})
-    assert enabled.json()["data"]["next_run_at"] == created["next_run_at"]
+    # A recurring plan starts from the enable moment, not from before the pause.
+    assert enabled.json()["data"]["next_run_at"] == "2026-01-02T09:00:00.000000Z"
     assert enabled.json()["data"]["revision"] == 3
 
     edited = client.put(
@@ -121,7 +123,7 @@ def test_create_preview_enable_disable_and_validation(chat_env, monkeypatch) -> 
         json=payload(name="新的日报名称"),
     )
     assert edited.status_code == 200, edited.text
-    assert edited.json()["data"]["next_run_at"] == created["next_run_at"]
+    assert edited.json()["data"]["next_run_at"] == "2026-01-02T09:00:00.000000Z"
     assert edited.json()["data"]["revision"] == 4
 
     listing_response = client.get(BASE)
