@@ -76,6 +76,13 @@ services:
       AUTOMATION_SCAN_INTERVAL_SECONDS: ${AUTOMATION_SCAN_INTERVAL_SECONDS:-30}
       AUTOMATION_SCAN_BATCH: ${AUTOMATION_SCAN_BATCH:-20}
       AUTOMATION_MAX_REVIEW_NOTE_CHARS: ${AUTOMATION_MAX_REVIEW_NOTE_CHARS:-2000}
+    # 12 MCP: mounts the Streamable HTTP endpoint at /mcp/. Set MCP_PUBLIC_URL
+    # to an address the CLI runtime can reach; only these hosts/origins may call it.
+      MCP_GRANT_TTL_SECONDS: ${MCP_GRANT_TTL_SECONDS:-300}
+      MCP_DRAFT_TTL_SECONDS: ${MCP_DRAFT_TTL_SECONDS:-3600}
+      MCP_PUBLIC_URL: ${MCP_PUBLIC_URL:-http://127.0.0.1:8000/mcp/}
+      MCP_ALLOWED_HOSTS: ${MCP_ALLOWED_HOSTS:-127.0.0.1,localhost,127.0.0.1:*,localhost:*}
+      MCP_ALLOWED_ORIGINS: ${MCP_ALLOWED_ORIGINS:-http://127.0.0.1:*,http://localhost:*}
     volumes:
       # Keeps CLI session files when the backend container is recreated, so
       # existing chats can continue. Only used while RUNTIME_WORKSPACE_ROOT

@@ -127,6 +127,15 @@ class Settings(BaseSettings):
     # Test-only escape hatch for httpx.MockTransport against localhost URLs.
     model_allow_localhost_http: bool = False
 
+    # 12 MCP and Skills. The grant is only valid for one chat run; the draft
+    # stays usable until its own, shorter deadline. Host/Origin allow-lists
+    # protect the mounted Streamable HTTP endpoint from DNS rebinding.
+    mcp_grant_ttl_seconds: float = Field(default=300.0, gt=0, le=86400)
+    mcp_draft_ttl_seconds: float = Field(default=3600.0, gt=0, le=7 * 86400)
+    mcp_public_url: str = "http://127.0.0.1:8000/mcp"
+    mcp_allowed_hosts: str = "127.0.0.1,localhost,127.0.0.1:*,localhost:*"
+    mcp_allowed_origins: str = "http://127.0.0.1:*,http://localhost:*"
+
     def database_url(self) -> str:
         user = quote_plus(self.db_user)
         password = quote_plus(self.db_password)

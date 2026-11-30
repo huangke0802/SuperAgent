@@ -583,6 +583,14 @@ docker compose --profile cli run --rm cli-runtime claude --version
 # RUNTIME_ADAPTER=claude）；RUNTIME_CLI_IMAGE 由 Compose 传给后端。
 ```
 
+## MCP 与 Skill（新增后端能力）
+
+迁移 `0011` 建立 `task_drafts`、`mcp_run_grants`、`skills`、`mcp_audit_logs`。MCP 端点挂在 `/mcp/`（配置中的 `MCP_PUBLIC_URL` 使用该完整路径，避免隐式重定向），使用 `mcp==2.3.0` 的 `MCPServer` 与 `streamable_http_app()`；宿主 lifespan 会进入 `session_manager.run()`。默认只允许 `127.0.0.1`/`localhost` 的 Host 与本机 Origin，配置见 `.env.example` 的 `MCP_ALLOWED_HOSTS`、`MCP_ALLOWED_ORIGINS`、`MCP_PUBLIC_URL`。
+
+每个 Chat Run 签发独立 Bearer 凭据，数据库只存 SHA-256；讨论轮可用 `prepare_task/list_tasks/get_task`，确认后的继续轮只可用绑定该草案的 `create_task`。`tools/list` 按本轮授权过滤，`tools/call` 再次独立校验；浏览器 Cookie 不参与 MCP 认证。凭据明文只随该轮 `RunRequest.extra_env`（`SUPERAGENT_MCP_TOKEN/URL/TOOLS`）传给 CLI，并写入本轮隔离的 0600 `.mcp.json`（仅引用环境变量），运行结束、取消、重启恢复或 shutdown 时撤销，不删除用户已有的配置文件。审计日志只记录身份、工具名、关联 ID 和结果类别。
+
+草案 HTTP 接口在 `/api/v1/chat/sessions/{session_id}/task-drafts`：`GET /task-drafts`、`POST /{draft_id}/confirm|cancel|continue`；`continue` 在返回 SSE 前完成全部校验，错误为普通 JSON。Skill 接口在 `/api/v1/skills`，服务端身份定租户、软删除、列表省略 `content`，只保存文本，不执行也不自动加载。
+
 ## 约定与限制
 
 - 业务接口统一返回 `code`、`message`、`data` 和 `request_id`；`request_id` 由服务端生成，同时写入 `X-Request-ID` 响应头和 JSON 结构化日志。客户端传入的同名请求头不会被信任。

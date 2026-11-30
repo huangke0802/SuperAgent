@@ -67,7 +67,7 @@ def test_migration_creates_chat_tables_on_empty_database(chat_database) -> None:
                 "AND COLUMN_NAME = 'deleted_at'"
             )
         ).one()
-    assert version == "0010"
+    assert version == "0011"
     # The write-ahead marker: absent for every run that was never handed over.
     assert tuple(column) == ("YES", 6)
     assert tuple(request_column) == ("YES",)

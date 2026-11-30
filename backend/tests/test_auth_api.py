@@ -287,6 +287,7 @@ def test_login_cookie_me_and_logout(client: TestClient) -> None:
 def test_invalid_session_cookie_is_rejected(client: TestClient) -> None:
     registered = register(client, "stale-org")
     assert login(client, "stale-org", registered["temporary_password"]).status_code == 200
+    client.cookies.clear()
     client.cookies.set(SESSION_COOKIE_NAME, "not-a-real-session")
     response = client.get(f"{AUTH}/me")
     assert response.status_code == 401
@@ -397,11 +398,13 @@ def test_change_password_keeps_current_session_only(
     assert changed.status_code == 200
     assert auth_client.get(f"{AUTH}/me").status_code == 200
 
+    auth_client.cookies.clear()
     auth_client.cookies.set(SESSION_COOKIE_NAME, first_token)
     stale = auth_client.get(f"{AUTH}/me")
     assert stale.status_code == 401
     assert stale.json()["code"] == "AUTH_REQUIRED"
 
+    auth_client.cookies.clear()
     auth_client.cookies.set(SESSION_COOKIE_NAME, second_token)
     assert auth_client.get(f"{AUTH}/me").status_code == 200
 

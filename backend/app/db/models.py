@@ -621,3 +621,95 @@ class CliProviderBinding(Base):
     updated_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
 
 
+class TaskDraftRecord(Base):
+    """A confirmed-then-consumed task proposal produced by one chat run."""
+
+    __tablename__ = "task_drafts"
+    __table_args__ = (
+        Index("ix_task_drafts_identity_created", "identity_id", "created_at", "id"),
+        Index("ix_task_drafts_session", "identity_id", "session_id", "created_at"),
+        UniqueConstraint("task_id", name="uq_task_drafts_task"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    identity_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    agent_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    session_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    source_chat_run_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    consuming_chat_run_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    goal: Mapped[str] = mapped_column(_LONG_TEXT, nullable=False)
+    acceptance_criteria: Mapped[list[Any]] = mapped_column(JSON, nullable=False)
+    input_template_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # pending | confirmed | consumed | cancelled | expired
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    task_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # SHA-256 of the validated draft fields; never a credential.
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    confirmed_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    confirmed_at: Mapped[datetime | None] = mapped_column(_TIMESTAMP, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+
+
+class McpRunGrant(Base):
+    """One short-lived MCP credential for one chat run. Only its hash is stored."""
+
+    __tablename__ = "mcp_run_grants"
+    __table_args__ = (
+        UniqueConstraint("token_hash", name="uq_mcp_run_grants_token_hash"),
+        Index("ix_mcp_run_grants_run", "chat_run_id", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    identity_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    agent_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    session_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    chat_run_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    allowed_tools: Mapped[list[str]] = mapped_column(JSON, nullable=False)
+    draft_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+    revoked_at: Mapped[datetime | None] = mapped_column(_TIMESTAMP, nullable=True)
+
+
+class Skill(Base):
+    """A tenant's stored skill text. Never executed or loaded automatically."""
+
+    __tablename__ = "skills"
+    __table_args__ = (
+        Index("ix_skills_identity_created", "identity_id", "created_at", "id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    identity_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    description: Mapped[str] = mapped_column(String(1000), nullable=False, default="")
+    content: Mapped[str] = mapped_column(_LONG_TEXT, nullable=False)
+    created_by: Mapped[str] = mapped_column(String(64), nullable=False)
+    updated_by: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+    deleted_at: Mapped[datetime | None] = mapped_column(_TIMESTAMP, nullable=True)
+
+
+class McpAuditLog(Base):
+    """Metadata only: no prompt text, draft body, tool output or credential."""
+
+    __tablename__ = "mcp_audit_logs"
+    __table_args__ = (
+        Index("ix_mcp_audit_logs_identity_created", "identity_id", "created_at", "id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    identity_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    tool_name: Mapped[str] = mapped_column(String(64), nullable=False)
+    chat_run_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    draft_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    task_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    result_category: Mapped[str] = mapped_column(String(32), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+
+

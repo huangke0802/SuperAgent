@@ -22,11 +22,36 @@ import {
   sendMessage,
 } from '../api/chat'
 import { listSelections, setSelection, type Model, type Selection } from '../api/models'
+import {
+  cancelDraft,
+  confirmDraft,
+  continueDraft,
+  listDrafts,
+  type TaskDraft,
+  type TaskDraftStatus,
+} from '../api/taskDrafts'
 import { ServiceStatus } from './ServiceStatus'
 
 type Notice = { tone: 'error' | 'info'; text: string }
 
 type Phase = 'sending' | 'streaming' | 'stopping'
+
+type DraftAction = 'confirm' | 'cancel' | 'continue'
+
+type DraftRun = {
+  key: number
+  draftId: string
+  title: string
+  runId: string | null
+  phase: 'sending' | 'streaming' | 'done'
+  text: string
+  truncated: boolean
+  error: ChatError | null
+  usage: Usage | null
+  unsaved: boolean
+  finalStatus: string | null
+  live: boolean
+}
 
 type SessionScope = 'active' | 'archived'
 
@@ -177,8 +202,10 @@ function mergeRows(history: ChatMessage[], pending: Pending | null): Row[] {
 
 export function ChatWorkspace({
   onCreateTask,
+  onOpenTask,
 }: {
   onCreateTask?: (goal: string, sourceSessionId: string | null) => void
+  onOpenTask?: (taskId: string) => void
 }) {
   const [sessions, setSessions] = useState<ChatSession[] | null>(null)
   const [sessionId, setSessionId] = useState<string | null>(null)
@@ -202,10 +229,18 @@ export function ChatWorkspace({
   const [modelMenuOpen, setModelMenuOpen] = useState(false)
   const [modelSearch, setModelSearch] = useState('')
   const [modelSwitching, setModelSwitching] = useState(false)
+  const [taskDrafts, setTaskDrafts] = useState<TaskDraft[]>([])
+  const [draftBusy, setDraftBusy] = useState<{ draftId: string; action: DraftAction } | null>(null)
+  const [draftRun, setDraftRun] = useState<DraftRun | null>(null)
 
   const streamRef = useRef<AbortController | null>(null)
   const pendingKey = useRef(0)
   const historyRequest = useRef(0)
+  const draftRequest = useRef(0)
+  const draftRunKey = useRef(0)
+  const draftActionRef = useRef<{ draftId: string; action: DraftAction } | null>(null)
+  // Continuing a draft is not cancelled when the page is left: the run keeps going.
+  const draftStreamRef = useRef<AbortController | null>(null)
   const messagesRef = useRef<HTMLDivElement | null>(null)
   const stickToBottom = useRef(true)
   // Bumped whenever the person picks or starts a chat, so a slow first load
@@ -218,6 +253,20 @@ export function ChatWorkspace({
   const stopStream = useCallback(() => {
     streamRef.current?.abort()
     streamRef.current = null
+  }, [])
+
+  const refreshDrafts = useCallback(async (id: string | null) => {
+    const request = ++draftRequest.current
+    if (!id) {
+      setTaskDrafts([])
+      return
+    }
+    try {
+      const drafts = await listDrafts(id)
+      if (request === draftRequest.current) setTaskDrafts(drafts)
+    } catch {
+      // Failures stay silent here: the last known list is still truthful.
+    }
   }, [])
 
   const refreshSessions = useCallback(
@@ -274,6 +323,15 @@ export function ChatWorkspace({
       streamRef.current?.abort()
     }
   }, [loadHistory])
+
+  // Drafts are server-owned: load them whenever the open session changes.
+  useEffect(() => {
+    void refreshDrafts(sessionId)
+    setDraftRun(null)
+    return () => {
+      draftRequest.current += 1
+    }
+  }, [refreshDrafts, sessionId])
 
   // The composer chip comes from resolved selections. Discovery failures stay
   // silent (401 is signalled by the API layer): chatting still works.
@@ -475,6 +533,115 @@ export function ChatWorkspace({
     setPending((value) => (value?.key === key ? null : value))
   }, [])
 
+  const patchDraftRun = useCallback(
+    (key: number, patch: Partial<DraftRun> | ((value: DraftRun) => Partial<DraftRun>)) => {
+      setDraftRun((value) => {
+        if (!value || value.key !== key) return value
+        return { ...value, ...(typeof patch === 'function' ? patch(value) : patch) }
+      })
+    },
+    [],
+  )
+
+  const handleDraftAction = useCallback(
+    async (draft: TaskDraft, action: 'confirm' | 'cancel') => {
+      const id = sessionId
+      if (!id || draftActionRef.current || draftStreamRef.current) return
+      const busy = { draftId: draft.draft_id, action }
+      draftActionRef.current = busy
+      setDraftBusy(busy)
+      setNotice(null)
+      try {
+        if (action === 'confirm') await confirmDraft(id, draft.draft_id)
+        else await cancelDraft(id, draft.draft_id)
+        setNotice({
+          tone: 'info',
+          text: action === 'confirm' ? '草案已确认，可继续创建任务。' : '草案已取消，未创建任务。',
+        })
+      } catch (error) {
+        setNotice({
+          tone: 'error',
+          text: `${action === 'confirm' ? '确认' : '取消'}失败：${describeError(error)}`,
+        })
+      } finally {
+        draftActionRef.current = null
+        setDraftBusy(null)
+        await refreshDrafts(id)
+      }
+    },
+    [refreshDrafts, sessionId],
+  )
+
+  const startDraftContinue = useCallback(
+    async (draft: TaskDraft) => {
+      const id = sessionId
+      if (!id || draftActionRef.current || draftStreamRef.current || streamRef.current) return
+      const busy = { draftId: draft.draft_id, action: 'continue' as const }
+      draftActionRef.current = busy
+      draftStreamRef.current = new AbortController()
+      const signal = draftStreamRef.current.signal
+      const key = ++draftRunKey.current
+      setDraftBusy(busy)
+      setNotice(null)
+      setDraftRun({
+        key,
+        draftId: draft.draft_id,
+        title: draft.title,
+        runId: null,
+        phase: 'sending',
+        text: '',
+        truncated: false,
+        error: null,
+        usage: null,
+        unsaved: false,
+        finalStatus: null,
+        live: true,
+      })
+      try {
+        const outcome = await continueDraft(id, draft.draft_id, signal, (event) => {
+          const data = event.data
+          if (event.event === 'accepted') patchDraftRun(key, { runId: event.run_id, phase: 'sending' })
+          else if (event.event === 'started') patchDraftRun(key, { phase: 'streaming' })
+          else if (event.event === 'output') {
+            patchDraftRun(key, (value) => ({
+              text: value.text + String(data.text ?? ''),
+              truncated: value.truncated || data.truncated === true,
+            }))
+          } else if (event.event === 'usage') {
+            patchDraftRun(key, { usage: data as unknown as Usage })
+          } else if (event.event === 'error') {
+            patchDraftRun(key, {
+              error: { code: String(data.code ?? 'unknown'), message: String(data.message ?? '') },
+            })
+            void refreshDrafts(id)
+          } else if (event.event === 'finished') {
+            void refreshDrafts(id)
+          }
+        })
+        patchDraftRun(key, {
+          live: false,
+          phase: 'done',
+          finalStatus: outcome.kind === 'finished' ? outcome.status : null,
+          unsaved: outcome.kind === 'finished' && !outcome.saved,
+        })
+        if (outcome.kind === 'invalid') setNotice({ tone: 'error', text: outcome.detail })
+        else if (outcome.kind === 'closed') {
+          setNotice({ tone: 'error', text: '继续创建的连接已断开，任务状态以服务端为准。' })
+        }
+        await refreshDrafts(id)
+      } catch (error) {
+        patchDraftRun(key, { live: false, phase: 'done' })
+        setNotice({ tone: 'error', text: `继续创建失败：${describeError(error)}` })
+        await refreshDrafts(id)
+      } finally {
+        draftStreamRef.current = null
+        draftActionRef.current = null
+        setDraftBusy(null)
+      }
+    },
+    [patchDraftRun, refreshDrafts, sessionId],
+  )
+
   /** The stream ended: find out what really happened and show the truth. */
   const settle = useCallback(
     async (outcome: StreamOutcome, id: string, key: number, content: string, runId: string | null) => {
@@ -489,6 +656,7 @@ export function ChatWorkspace({
           patchPending(key, { live: false, unsaved: true, finalStatus: outcome.status })
         }
         await refreshSessions()
+        await refreshDrafts(id)
         if (!outcome.saved) {
           setNotice({
             tone: 'error',
@@ -501,6 +669,7 @@ export function ChatWorkspace({
       // `closed` or `invalid`: the turn's state is unknown until we look it up.
       const data = await loadHistory(id)
       await refreshSessions()
+      await refreshDrafts(id)
       if (runId == null) {
         // The server may not have received the message at all.
         dropPending(key)
@@ -532,12 +701,12 @@ export function ChatWorkspace({
             : '连接异常中断。回复可能仍在后台生成，可以刷新查看最新状态。',
       })
     },
-    [dropPending, loadHistory, patchPending, refreshSessions],
+    [dropPending, loadHistory, patchPending, refreshDrafts, refreshSessions],
   )
 
   const send = useCallback(async () => {
     const content = draft
-    if (!content.trim() || streamRef.current) return
+    if (!content.trim() || streamRef.current || draftStreamRef.current) return
     viewRequest.current += 1
     const view = viewRequest.current
     setDraft('')
@@ -588,6 +757,9 @@ export function ChatWorkspace({
           patchPending(key, {
             error: { code: String(data.code ?? 'unknown'), message: String(data.message ?? '') },
           })
+          void refreshDrafts(id)
+        } else if (event.event === 'finished') {
+          void refreshDrafts(id)
         }
       })
       streamRef.current = null
@@ -610,12 +782,15 @@ export function ChatWorkspace({
       setDraft((value) => value || content)
       const failure = error as ChatError
       setNotice({ tone: 'error', text: ERROR_LABEL[failure.code] ?? describeError(error) })
-      if (id) void loadHistory(id) // a refusal usually means our view is out of date
+      if (id) {
+        void loadHistory(id) // a refusal usually means our view is out of date
+        void refreshDrafts(id)
+      }
     } finally {
       setSending(false)
       setSettling(false)
     }
-  }, [draft, dropPending, loadHistory, patchPending, refreshSessions, sessionId, settle])
+  }, [draft, dropPending, loadHistory, patchPending, refreshDrafts, refreshSessions, sessionId, settle])
 
   const stop = useCallback(async () => {
     if (!sessionId) return
@@ -648,6 +823,10 @@ export function ChatWorkspace({
     sessions?.some((item) => item.session_id === sessionId && item.archived_at) === true
   const blocked = history?.status === 'blocked' || history?.status === 'save_failed' || archived
   const generating = pending?.live === true
+  const draftRunning = draftRun?.live === true || draftStreamRef.current != null
+  const draftActionDisabled = draftBusy !== null
+  const continueDisabled =
+    draftActionDisabled || generating || sending || settling || draftRunning
   const backgroundRunning =
     sessionId != null && history?.status === 'running' && !generating && !settling
 
@@ -661,7 +840,7 @@ export function ChatWorkspace({
   useLayoutEffect(() => {
     const node = messagesRef.current
     if (node && stickToBottom.current) node.scrollTop = node.scrollHeight
-  }, [rows, sessionId])
+  }, [rows, draftRun?.text, sessionId])
 
   const onKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
     // An open model menu owns the keyboard until it closes.
@@ -669,7 +848,7 @@ export function ChatWorkspace({
     // Enter sends; Shift+Enter is a new line; an input method's Enter confirms candidates.
     if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
       event.preventDefault()
-      if (!generating && !blocked && !sending) void send()
+      if (!generating && !blocked && !sending && !draftRunning) void send()
     }
   }
 
@@ -1016,7 +1195,36 @@ export function ChatWorkspace({
             stickToBottom.current = node.scrollHeight - node.scrollTop - node.clientHeight < 80
           }}
         >
-          {rows.length === 0 ? (
+          {taskDrafts.length > 0 && (
+            <section className="task-drafts" aria-label="任务草案">
+              <div className="task-drafts__head">
+                <h2 className="task-drafts__title">任务草案</h2>
+                <span className="cv-status cv-status--info" role="status">
+                  <span className="cv-status__dot" aria-hidden="true" />
+                  <span className="cv-status__label">
+                    共 <span className="cv-mono">{taskDrafts.length}</span> 项 · 来自服务端
+                  </span>
+                </span>
+              </div>
+              <div className="task-drafts__list cv-scrollbar-thin">
+                {taskDrafts.map((item) => (
+                  <DraftCard
+                    key={item.draft_id}
+                    draft={item}
+                    busyAction={draftBusy?.draftId === item.draft_id ? draftBusy.action : null}
+                    actionsDisabled={draftActionDisabled}
+                    continueDisabled={continueDisabled}
+                    onConfirm={() => void handleDraftAction(item, 'confirm')}
+                    onCancel={() => void handleDraftAction(item, 'cancel')}
+                    onContinue={() => void startDraftContinue(item)}
+                    onOpenTask={onOpenTask}
+                  />
+                ))}
+              </div>
+            </section>
+          )}
+          {draftRun && <DraftRunMessage run={draftRun} />}
+          {rows.length === 0 && taskDrafts.length === 0 && !draftRun ? (
             <div className="demo-welcome">
               <h1>你想完成什么工作？</h1>
               <p>消息会交给默认 Agent 执行，回复实时显示。当前使用测试 CLI，返回的是测试数据；资料上传与 Agent 选择后续实现。</p>
@@ -1038,20 +1246,22 @@ export function ChatWorkspace({
             event.preventDefault()
             if (modelMenuOpen) return
             if (generating) void stop()
-            else void send()
+            else if (!draftRunning) void send()
           }}
         >
           <textarea
             className="composer__input"
             rows={2}
             value={draft}
-            disabled={blocked}
+            disabled={blocked || draftRunning}
             placeholder={
               archived
                 ? '已归档对话，取消归档后可继续发送'
                 : blocked
                   ? '这个对话已暂停发送，请新建对话'
-                  : '描述你想完成的工作'
+                  : draftRunning
+                    ? '任务草案正在继续创建，请等待本轮结束'
+                    : '描述你想完成的工作'
             }
             aria-label="消息内容"
             onChange={(event) => setDraft(event.target.value)}
@@ -1061,9 +1271,11 @@ export function ChatWorkspace({
             <span className="composer__hint">
               {archived
                 ? '已归档 · 取消归档后可继续发送'
-                : generating
-                  ? '生成中 · Enter 换行，点击按钮停止'
-                  : 'Enter 发送 · Shift+Enter 换行'}
+                : draftRunning
+                  ? '草案继续创建中 · 本轮结束后可发送消息'
+                  : generating
+                    ? '生成中 · Enter 换行，点击按钮停止'
+                    : 'Enter 发送 · Shift+Enter 换行'}
             </span>
             <div className="composer__actions">
               {onCreateTask && draft.trim() && !generating && (
@@ -1174,7 +1386,7 @@ export function ChatWorkspace({
                   type="submit"
                   aria-label="发送消息"
                   title="发送"
-                  disabled={blocked || sending || !draft.trim()}
+                  disabled={blocked || sending || draftRunning || !draft.trim()}
                 >
                   ↑
                 </button>
@@ -1208,7 +1420,7 @@ export function ChatWorkspace({
         <section className="panel-card">
           <span className="panel-card__title">工作方法</span>
           <p className="demo-muted">澄清目标 → 确认任务 → 查看交付</p>
-          <p className="demo-muted">Skill 与工具管理尚未实现。</p>
+          <p className="demo-muted">Skill 管理在管理页，运行时加载将在后续课程实现。</p>
         </section>
       </aside>
 
@@ -1262,6 +1474,162 @@ export function ChatWorkspace({
           </div>
         </div>
       )}
+    </>
+  )
+}
+
+const DRAFT_STATUS_META: Record<TaskDraftStatus, { label: string; tone: string }> = {
+  pending: { label: '待确认', tone: 'cv-status--info' },
+  confirmed: { label: '已确认', tone: 'cv-status--info' },
+  consumed: { label: '已创建任务', tone: 'cv-status--success' },
+  cancelled: { label: '已取消', tone: 'cv-status--danger' },
+  expired: { label: '已过期', tone: 'cv-status--warning' },
+}
+
+function DraftCard({
+  draft,
+  busyAction,
+  actionsDisabled,
+  continueDisabled,
+  onConfirm,
+  onCancel,
+  onContinue,
+  onOpenTask,
+}: {
+  draft: TaskDraft
+  busyAction: DraftAction | null
+  actionsDisabled: boolean
+  continueDisabled: boolean
+  onConfirm: () => void
+  onCancel: () => void
+  onContinue: () => void
+  onOpenTask?: (taskId: string) => void
+}) {
+  const meta = DRAFT_STATUS_META[draft.status] ?? { label: draft.status, tone: 'cv-status--info' }
+  const busy = busyAction !== null
+  const disabled = actionsDisabled || busy
+  return (
+    <article className={`task-draft task-draft--${draft.status}`} aria-busy={busy}>
+      <header className="task-draft__head">
+        <strong className="task-draft__title">{draft.title}</strong>
+        <span className={`cv-status ${meta.tone}`} role="status">
+          <span className="cv-status__dot" aria-hidden="true" />
+          <span className="cv-status__label">{meta.label}</span>
+        </span>
+      </header>
+      {draft.status === 'pending' && (
+        <>
+          <p className="task-draft__goal">{draft.goal}</p>
+          <div className="task-draft__section">
+            <span className="cv-field__label">验收要求</span>
+            {draft.acceptance_criteria.length > 0 ? (
+              <ol className="task-draft__criteria">
+                {draft.acceptance_criteria.map((item, index) => (
+                  <li key={`${index}-${item}`}>{item}</li>
+                ))}
+              </ol>
+            ) : (
+              <p className="task-draft__hint">未给出验收要求</p>
+            )}
+          </div>
+        </>
+      )}
+      <div className="task-draft__meta">
+        <span>
+          输入模板 <span className="cv-mono">{draft.input_template_id ?? '未指定'}</span>
+        </span>
+        <span>
+          到期 <span className="cv-mono">{formatStamp(draft.expires_at)}</span>
+        </span>
+        <span>
+          草案 <span className="cv-mono">{draft.draft_id}</span>
+        </span>
+      </div>
+      {draft.status === 'pending' && (
+        <div className="task-draft__actions">
+          <button
+            className="cv-button cv-button--sm cv-button--secondary"
+            type="button"
+            disabled={disabled}
+            onClick={onConfirm}
+          >
+            确认创建
+          </button>
+          <button
+            className="cv-button cv-button--sm cv-button--ghost"
+            type="button"
+            disabled={disabled}
+            onClick={onCancel}
+          >
+            取消
+          </button>
+          {busyAction && (
+            <span className="task-draft__busy">
+              {busyAction === 'confirm' ? '正在确认…' : busyAction === 'cancel' ? '正在取消…' : '正在继续创建…'}
+            </span>
+          )}
+        </div>
+      )}
+      {draft.status === 'confirmed' &&
+        (draft.task_id ? (
+          <button
+            className="cv-button cv-button--sm cv-button--secondary"
+            type="button"
+            disabled={!onOpenTask}
+            onClick={() => onOpenTask?.(draft.task_id!)}
+          >
+            打开任务 <span className="cv-mono">{draft.task_id}</span>
+          </button>
+        ) : (
+          <div className="task-draft__actions">
+            <span className="task-draft__hint">已确认，尚未创建</span>
+            <button
+              className="cv-button cv-button--sm cv-button--secondary"
+              type="button"
+              disabled={continueDisabled || busy}
+              onClick={onContinue}
+            >
+              继续创建
+            </button>
+            {busyAction === 'continue' && <span className="task-draft__busy">正在继续创建…</span>}
+          </div>
+        ))}
+      {draft.status === 'consumed' &&
+        (draft.task_id ? (
+          <button
+            className="cv-button cv-button--sm cv-button--secondary"
+            type="button"
+            disabled={!onOpenTask}
+            onClick={() => onOpenTask?.(draft.task_id!)}
+          >
+            打开任务 <span className="cv-mono">{draft.task_id}</span>
+          </button>
+        ) : (
+          <p className="task-draft__hint">任务已创建，但服务端未返回任务标识。</p>
+        ))}
+      {(draft.status === 'cancelled' || draft.status === 'expired') && (
+        <p className="task-draft__hint">未创建任务，无需继续操作。</p>
+      )}
+    </article>
+  )
+}
+
+function DraftRunMessage({ run }: { run: DraftRun }) {
+  return (
+    <>
+      <div className="msg msg--user">
+        <div className="bubble">继续创建任务：{run.title}</div>
+      </div>
+      <AssistantBubble
+        text={run.text}
+        status={run.phase}
+        truncated={run.truncated}
+        error={run.error}
+        usage={run.usage}
+        unsaved={run.unsaved}
+        runId={run.runId}
+        finalStatus={run.finalStatus}
+      />
     </>
   )
 }
@@ -1328,6 +1696,7 @@ function AssistantBubble({
   unsaved = false,
   disconnected = false,
   runId,
+  finalStatus = null,
   onOpenTrace,
 }: {
   text: string
@@ -1339,6 +1708,7 @@ function AssistantBubble({
   unsaved?: boolean
   disconnected?: boolean
   runId?: string | null
+  finalStatus?: string | null
   onOpenTrace?: (runId: string) => void
 }) {
   const live = status != null && LIVE.has(status)
@@ -1360,6 +1730,12 @@ function AssistantBubble({
   if (truncated) chips.push({ text: '回复过长，已截断' })
   if (unsaved) chips.push({ text: ERROR_LABEL.save_failed, emphasis: true })
   if (error) chips.push({ text: errorText(error), emphasis: failed })
+  if (finalStatus && finalStatus !== 'succeeded') {
+    chips.push({
+      text: `运行结束 · ${finalStatus}`,
+      emphasis: failed || finalStatus === 'failed' || finalStatus === 'timed_out',
+    })
+  }
 
   return (
     <div className="msg msg--agent">

@@ -10,13 +10,30 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any
 
-from ..auth.context import current_identity
-from ..core.config import Settings
+from ..auth.context import identity_for
+from ..core.config import Settings, settings
 from ..db import session as db_session
 from ..db.models import utc_now
+from ..mcp.cli import RunCliConfig, mcp_env, prepare_cli_config
+from ..mcp.config import (
+    CONFIRM_TOOLS,
+    DISCUSSION_TOOLS,
+    McpConfig,
+    mcp_config_from,
+)
+from ..mcp.errors import DraftError
+from ..mcp.storage import (
+    GrantContext,
+    bind_grant_run,
+    get_draft,
+    issue_grant,
+    revoke_all_active,
+    revoke_grant,
+)
 from ..models.runtime_env import resolve_runtime_selection
 from ..runtime.adapters import ADAPTER_FACTORIES
 from ..runtime.config import RuntimeConfig
@@ -102,6 +119,13 @@ class ActiveTurn:
         self.trace_buffer: list[TraceRecord] = []
         self.ready = asyncio.Event()
         self.task: asyncio.Task[None] | None = None
+        # MCP access is bound to this run and revoked when the run ends.
+        self.mcp_token: str | None = None
+        self.mcp_grant: GrantContext | None = None
+        self.mcp_tools: tuple[str, ...] = ()
+        self.mcp_draft_id: str | None = None
+        self.mcp_context: str | None = None
+        self.mcp_config: RunCliConfig | None = None
 
 
 class _Collector:
@@ -182,9 +206,11 @@ class ChatService:
         sse_queue_events: int = 256,
         sse_queue_bytes: int = 1024 * 1024,
         heartbeat_seconds: float = 15.0,
+        mcp_cfg: McpConfig | None = None,
     ) -> None:
         self.cfg = cfg
         self.runtime = runtime
+        self.mcp_cfg = mcp_cfg or mcp_config_from(settings)
         self.heartbeat_seconds = heartbeat_seconds
         self._max_events = sse_queue_events
         self._max_bytes = sse_queue_bytes
@@ -219,12 +245,56 @@ class ChatService:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        for turn in list(self._turns.values()):
+            await self._release_mcp(turn)
+        # Nothing issued by this process may survive its shutdown.
+        await asyncio.to_thread(self._revoke_all_grants)
 
     # ----- reads and writes on a worker thread ----------------------------
 
     def _recover(self) -> dict[str, int]:
         with db_session.SessionLocal() as db, db.begin():
+            # The old process is gone: none of its grants can be trusted.
+            revoke_all_active(db)
             return recover_interrupted(db)
+
+    @staticmethod
+    def _revoke_all_grants() -> None:
+        with db_session.SessionLocal() as db, db.begin():
+            revoke_all_active(db)
+
+    @staticmethod
+    def _revoke_token(token: str | None) -> None:
+        if token is None:
+            return
+        with db_session.SessionLocal() as db, db.begin():
+            revoke_grant(db, token)
+
+    @staticmethod
+    def _bind_grant(grant_id: str, chat_run_id: str) -> None:
+        with db_session.SessionLocal() as db, db.begin():
+            bind_grant_run(db, grant_id, chat_run_id)
+
+    async def _release_mcp(self, turn: ActiveTurn) -> None:
+        token, config = turn.mcp_token, turn.mcp_config
+        turn.mcp_token, turn.mcp_config = None, None
+        jobs = []
+        if token is not None:
+            jobs.append(asyncio.to_thread(self._revoke_token, token))
+        if config is not None:
+            jobs.append(asyncio.to_thread(config.cleanup))
+        if jobs:
+            await asyncio.gather(*jobs, return_exceptions=True)
+
+    async def _abandon_turn(self, turn: ActiveTurn, record: TurnRecord | None) -> None:
+        """Release a turn that failed after its DB row was already committed."""
+        await self._release_mcp(turn)
+        if record is not None:
+            try:
+                self._save(_failed(record.run_id, "internal_error"))
+            except Exception:  # noqa: BLE001 - keep the original failure visible
+                self._save_failed.add(turn.session_id)
+        self._resolve(turn, None)
 
     def create_session(self) -> dict[str, Any]:
         with db_session.SessionLocal() as db, db.begin():
@@ -315,6 +385,10 @@ class ChatService:
         """Check ownership before touching any in-memory, session-keyed state."""
         await asyncio.to_thread(self._require_session_owner, session_id)
 
+    async def verify_session_owner(self, session_id: str) -> None:
+        """Public form for HTTP routes that only need the ownership check."""
+        await self._verify_session_owner(session_id)
+
     # ----- one send -------------------------------------------------------
 
     async def send(self, session_id: str, content: str, request_id: str | None) -> ActiveTurn:
@@ -348,6 +422,106 @@ class ChatService:
         )
         return turn
 
+    @staticmethod
+    def _continue_error(exc: DraftError) -> ChatError:
+        """Stable JSON error codes for the draft continuation endpoint."""
+        message = {
+            "draft_consumed": "草案已被使用",
+            "draft_expired": "草案已过期",
+            "draft_not_ready": "草案尚未确认",
+            "tool_not_allowed": "草案不可用于本轮继续",
+        }.get(exc.code, "草案当前不可继续")
+        return ChatError(exc.status_code, exc.code, message)
+
+    def _prepare_continue(
+        self, session_id: str, draft_id: str, identity_id: str
+    ) -> tuple[str, GrantContext]:
+        """Check draft and session state in one transaction, then issue the grant."""
+        with db_session.SessionLocal() as db, db.begin():
+            session = get_session(db, self.cfg, session_id)
+            if session.status == "blocked":
+                raise ChatError(409, "session_blocked", "会话已被阻止，暂不能继续")
+            if session.status in {"running", "save_failed"}:
+                raise ChatError(409, "session_busy", "会话正在生成回复，请等待结束或先停止")
+            row = get_draft(db, identity_id, draft_id, session_id=session_id)
+            if row.status == "consumed":
+                raise DraftError(409, "draft_consumed", "草案已被使用")
+            if row.status in {"pending", "confirmed"} and row.expires_at <= utc_now():
+                raise DraftError(409, "draft_expired", "草案已过期")
+            if row.status != "confirmed":
+                raise DraftError(409, "draft_not_ready", "草案尚未确认")
+            return issue_grant(
+                db,
+                identity_id=identity_id,
+                agent_id=self.cfg.agent_id,
+                session_id=session_id,
+                chat_run_id="pending",
+                allowed_tools=CONFIRM_TOOLS,
+                draft_id=draft_id,
+                ttl_seconds=self.mcp_cfg.grant_ttl_seconds,
+            )
+
+    async def continue_from_draft(
+        self, session_id: str, draft_id: str, request_id: str | None
+    ) -> ActiveTurn:
+        """Create a new run bound to a confirmed draft; no `accepted` before checks."""
+        await self._verify_session_owner(session_id)
+        if session_id in self._save_failed:
+            raise ChatError(409, "session_busy", "上一轮回复保存失败，已暂停发送")
+        identity_id = self.cfg.identity_id
+        record: TurnRecord | None = None
+        try:
+            turn = await self._open(session_id)
+        except ChatError as exc:
+            if exc.code.startswith("SESSION_"):
+                raise ChatError(409, "session_busy", exc.message) from None
+            raise
+        try:
+            await asyncio.to_thread(
+                (self.cfg.workspace_base / session_id).mkdir, parents=True, exist_ok=True
+            )
+            token, grant = await asyncio.to_thread(
+                self._prepare_continue, session_id, draft_id, identity_id
+            )
+            turn.mcp_token = token
+            turn.mcp_grant = grant
+            turn.mcp_tools = CONFIRM_TOOLS
+            turn.mcp_draft_id = draft_id
+            turn.mcp_context = (
+                f"已确认草案 ID：{draft_id}。请调用 create_task 创建任务；"
+                "不得猜测或改写草案正文，也不要在回复中输出任何凭据。"
+            )
+            record = await asyncio.to_thread(
+                self._begin,
+                session_id,
+                "继续创建已确认的任务草案",
+                request_id,
+            )
+            await asyncio.to_thread(self._bind_grant, grant.id, record.run_id)
+            turn.mcp_grant = replace(grant, chat_run_id=record.run_id)
+        except ChatError:
+            await self._abandon_turn(turn, record)
+            raise
+        except DraftError as exc:
+            await self._abandon_turn(turn, record)
+            raise self._continue_error(exc) from None
+        except OSError:
+            await self._abandon_turn(turn, record)
+            raise ChatError(500, "INTERNAL_ERROR", "服务器内部错误") from None
+        except BaseException:
+            await self._abandon_turn(turn, record)
+            raise
+        self._resolve(turn, record)
+        turn.channel.publish(
+            "accepted",
+            {
+                "user_message_id": record.user_message_id,
+                "assistant_message_id": record.assistant_message_id,
+            },
+            self._base(turn),
+        )
+        return turn
+
     def start_turn(self, turn: ActiveTurn) -> None:
         """Register the background task. The service keeps the reference."""
         assert turn.run_id is not None
@@ -364,6 +538,38 @@ class ChatService:
         except RuntimeError:
             await self._complete(turn, None, _failed(turn.run_id, "submit_failed"))
 
+    def _issue_discussion_grant(
+        self, identity_id: str, session_id: str, chat_run_id: str
+    ) -> tuple[str, GrantContext]:
+        with db_session.SessionLocal() as db, db.begin():
+            return issue_grant(
+                db,
+                identity_id=identity_id,
+                agent_id=self.cfg.agent_id,
+                session_id=session_id,
+                chat_run_id=chat_run_id,
+                allowed_tools=DISCUSSION_TOOLS,
+                draft_id=None,
+                ttl_seconds=self.mcp_cfg.grant_ttl_seconds,
+            )
+
+    async def _prepare_mcp_run(
+        self, turn: ActiveTurn, record: TurnRecord, identity_id: str
+    ) -> dict[str, str]:
+        """One grant per run; its plaintext is only ever placed in extra_env."""
+        if turn.mcp_token is None:
+            token, grant = await asyncio.to_thread(
+                self._issue_discussion_grant, identity_id, turn.session_id, turn.run_id
+            )
+            turn.mcp_token = token
+            turn.mcp_grant = grant
+            turn.mcp_tools = DISCUSSION_TOOLS
+        config = await asyncio.to_thread(
+            prepare_cli_config, record.workspace, self.mcp_cfg.public_url
+        )
+        turn.mcp_config = config
+        return mcp_env(turn.mcp_token, self.mcp_cfg.public_url, turn.mcp_tools)
+
     async def _execute(self, turn: ActiveTurn) -> None:
         record = turn.record
         assert record is not None and turn.run_id is not None
@@ -372,7 +578,7 @@ class ChatService:
         try:
             # A background turn without a binding keeps the original server-side
             # CLI configuration; the browser never supplies model data.
-            identity_id = current_identity.get()
+            identity_id = identity_for(self.cfg.default_identity_id)
             selection = (
                 await asyncio.to_thread(
                     resolve_runtime_selection,
@@ -403,6 +609,17 @@ class ChatService:
                 config_home=selection.config_home if bound else None,
                 provider_env_ref=selection.provider_env_ref if bound else None,
             )
+            try:
+                env = await self._prepare_mcp_run(turn, record, identity_id)
+            except Exception:  # noqa: BLE001 - no token means no uncontrolled MCP access
+                await self._complete(
+                    turn, None, _failed(turn.run_id, "submit_failed")
+                )
+                return
+            materials = list(request.context_materials)
+            if turn.mcp_context:
+                materials.append(turn.mcp_context)
+            request = replace(request, extra_env={**request.extra_env, **env}, context_materials=tuple(materials))
             # Write-ahead: the run is handed over only once the database says so.
             # Otherwise a restart could not tell it from a run whose CLI is alive.
             submitted = await self._retry(
@@ -647,6 +864,7 @@ class ChatService:
     ) -> None:
         # Whatever happens below, the display stream must be closed.
         await self._flush_trace(turn)
+        await self._release_mcp(turn)
         try:
             if handle is not None:
                 self._release(handle)
@@ -739,6 +957,9 @@ class ChatService:
                 "accepted": False,
                 "status": session["status"],
             }
+        if turn.mcp_token is not None:
+            # A cancelled run can no longer use its MCP credential.
+            await asyncio.to_thread(self._revoke_token, turn.mcp_token)
         if send_now and turn.handle is not None:
             await turn.handle.cancel()
         return {

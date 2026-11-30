@@ -9,6 +9,7 @@ import { LoginView } from './components/LoginView'
 import { ModelsView } from './components/ModelsView'
 import { PersonalSettingsView } from './components/PersonalSettingsView'
 import { RegisterView } from './components/RegisterView'
+import { SkillsView } from './components/SkillsView'
 import { TasksView } from './components/TasksView'
 import { buildHref, navigate, useRoute } from './router.ts'
 
@@ -32,6 +33,7 @@ const ADMIN_SECTIONS = [
   { key: 'users', label: '用户与额度' },
   { key: 'agents', label: 'Agent 管理' },
   { key: 'models', label: '模型配置' },
+  { key: 'skills', label: 'Skill 管理' },
   { key: 'usage', label: '用量' },
 ] as const
 
@@ -42,6 +44,7 @@ const ADMIN_PLACEHOLDERS: Record<AdminKey, string> = {
   users: '当前不提供用户管理。',
   agents: 'Agent 配置尚未实现，不展示虚构的 Agent 账号。',
   models: '模型配置尚未实现，不展示示例密钥或模型状态。',
+  skills: 'Skill 管理，运行时加载将在后续课程实现。',
   usage: '用量统计尚未实现；未知用量不会按零展示。',
 }
 
@@ -71,12 +74,16 @@ function AdminView() {
           <p className="admin__sub">
             {section === 'models'
               ? '分别管理本机 CLI 引擎、模型服务和 CLI 绑定。'
-              : '管理入口 · 尚未实现'}
+              : section === 'skills'
+                ? 'Skill 管理，运行时加载将在后续课程实现。'
+                : '管理入口 · 尚未实现'}
           </p>
         </div>
         <div className="admin__body">
           {section === 'models' ? (
             <ModelsView />
+          ) : section === 'skills' ? (
+            <SkillsView />
           ) : section === 'overview' ? (
             <div className="placeholder-grid">
               {ADMIN_SECTIONS.filter((item) => item.key !== 'overview').map((item) => (
@@ -292,7 +299,9 @@ export default function App() {
           view === 'admin' ? 'layout--admin' : view === 'workspace' ? '' : 'layout--wide'
         }`}
       >
-        {view === 'workspace' && <ChatWorkspace onCreateTask={createTaskFromChat} />}
+        {view === 'workspace' && (
+          <ChatWorkspace onCreateTask={createTaskFromChat} onOpenTask={openTask} />
+        )}
         {view === 'tasks' && (
           <TasksView
             prefill={taskGoal}

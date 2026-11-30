@@ -4,7 +4,7 @@ import logging
 import time
 import uuid
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, Request
@@ -12,7 +12,7 @@ from fastapi.exceptions import RequestValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from .api.routes import auth, automations, chat, health, models, tasks
+from .api.routes import auth, automations, chat, drafts, health, models, skills, tasks
 from .automation.config import automation_config_from
 from .automation.errors import AutomationError
 from .automation.service import AutomationService
@@ -24,6 +24,10 @@ from .chat.service import ChatService, chat_config_from
 from .core.config import settings
 from .core.logging import configure_logging
 from .core.responses import failure, request_id_for
+from .mcp.config import mcp_config_from
+from .mcp.errors import DraftError
+from .mcp.server import build_mcp_app
+from .mcp.service import McpService
 from .models.errors import ModelError
 from .runtime.config import runtime_config_from_settings
 from .runtime.registry import build_manager
@@ -33,6 +37,16 @@ from .tasks.service import TaskService
 
 configure_logging()
 logger = logging.getLogger("superagent.api")
+
+
+class _TaskServiceProxy:
+    """The MCP app is mounted at build time; TaskService exists after lifespan starts."""
+
+    def __init__(self, app: FastAPI) -> None:
+        self._app = app
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._app.state.tasks, name)
 
 
 @asynccontextmanager
@@ -62,6 +76,12 @@ async def chat_lifespan(app: FastAPI) -> AsyncIterator[None]:
         scan_seconds=settings.automation_scan_interval_seconds,
     )
     app.state.automations = automation_service
+    # The mounted MCP sub-app has its own lifespan; Starlette does not run it
+    # for mounts, so the host must enter it here or every MCP request fails.
+    exit_stack = AsyncExitStack()
+    mcp_server = getattr(app.state, "mcp_server", None)
+    if mcp_server is not None:
+        await exit_stack.enter_async_context(mcp_server.session_manager.run())
     recovered = await service.start()
     if recovered:
         logger.info(
@@ -98,6 +118,7 @@ async def chat_lifespan(app: FastAPI) -> AsyncIterator[None]:
                 "runtime resources unconfirmed after close",
                 extra={"event_type": "runtime_close_unconfirmed", "resource_refs": unconfirmed},
             )
+        await exit_stack.aclose()
 
 
 def application_lifespan(*, chat_enabled: bool):
@@ -123,11 +144,19 @@ def create_app(*, chat_enabled: bool = True) -> FastAPI:
     app.include_router(auth.router, prefix="/api/v1")
     # Model configuration only needs the database and the identity context.
     app.include_router(models.router, prefix="/api/v1")
+    app.include_router(skills.router, prefix="/api/v1")
     app.router.lifespan_context = application_lifespan(chat_enabled=chat_enabled)
     if chat_enabled:
         app.include_router(chat.router, prefix="/api/v1")
+        app.include_router(drafts.router, prefix="/api/v1")
         app.include_router(tasks.router, prefix="/api/v1")
         app.include_router(automations.router, prefix="/api/v1")
+        mcp_cfg = mcp_config_from(settings)
+        mcp_service = McpService(mcp_cfg, _TaskServiceProxy(app))
+        mcp_server, mcp_app = build_mcp_app(mcp_service, mcp_cfg)
+        app.state.mcp = mcp_service
+        app.state.mcp_server = mcp_server
+        app.mount("/mcp", mcp_app)
 
     @app.exception_handler(AuthError)
     async def auth_error_handler(request: Request, exc: AuthError) -> Any:
@@ -143,6 +172,10 @@ def create_app(*, chat_enabled: bool = True) -> FastAPI:
 
     @app.exception_handler(AutomationError)
     async def automation_error_handler(request: Request, exc: AutomationError) -> Any:
+        return failure(request, exc.status_code, exc.code, exc.message, exc.data)
+
+    @app.exception_handler(DraftError)
+    async def draft_error_handler(request: Request, exc: DraftError) -> Any:
         return failure(request, exc.status_code, exc.code, exc.message, exc.data)
 
     @app.exception_handler(ModelError)
