@@ -540,6 +540,28 @@ Automation 只决定“何时创建普通 Task”：员工保存目标、验收�
 
 开启鉴权且请求携带 `sa_session` 时，所有非 GET/HEAD/OPTIONS 请求必须带 `X-Requested-With: SuperAgent`，否则返回 `403 CSRF_REJECTED`；没有 Cookie 的登录/注册请求不受此限制。新增环境变量：`AUTH_ENABLED`（默认 `true`）、`AUTH_SESSION_TTL_SECONDS`（默认 `86400`）、`AUTH_COOKIE_SECURE`（默认 `false`，HTTPS 部署设为 `true`）、`AUTH_BOOTSTRAP_USERNAME`（默认 `admin`）、`AUTH_BOOTSTRAP_PASSWORD`（默认空，不创建初始用户）。测试使用临时 SQLite 文件，不连接开发库；`cd backend && .venv/bin/python -m pytest -q tests/test_auth_api.py tests/test_contract.py` 已通过。
 
+## 模型配置与自动检测（第 11 节）
+
+管理员可在 `/api/v1/models` 管理按组织隔离的模型来源。路由挂在 `require_identity` 下；`POST/PATCH/DELETE/refresh` 额外要求当前登录用户 `is_admin=true`，否则返回 `403 MODEL_ADMIN_REQUIRED`。统一响应沿用 `code/message/data/request_id`。
+
+| 方法与路径 | 成功时的 `data` |
+| --- | --- |
+| `GET /api/v1/models/presets` | `presets`：GLM、Kimi Code、Qwen Code、Qoder CN、天翼 Token Plan 五个固定预设 |
+| `GET /api/v1/models/sources` | `sources`：当前组织的来源列表 |
+| `POST /api/v1/models/sources` | `source`、`models`；保存后立即尝试拉取，失败也返回 200 并写入 `last_error` |
+| `PATCH /api/v1/models/sources/{id}` | `source`、`models`；`api_key` 留空或省略表示保持原值 |
+| `DELETE /api/v1/models/sources/{id}` | `{}`，级联删除模型目录 |
+| `POST /api/v1/models/sources/{id}/refresh` | `source`、`models`；重新拉取并替换目录 |
+| `GET /api/v1/models/sources/{id}/models` | `models` |
+
+`Source` 只暴露 `api_key_masked`（`c200****181f`）与 `api_key_configured`，不返回明文或密文；`status` 取 `ready`（拉取成功）、`error`（拉取失败）、`pending`（未拉取/无公开接口）或 `disabled`（已停用）。`Model` 字段为 `id`、`name`、`description`、`context_length`、`supports_reasoning`、`available`、`checked_at`。非管理员、跨组织或不存在的来源统一返回 `404 MODEL_NOT_FOUND`，不泄露其他组织的数据。
+
+API Key 用 `cryptography.fernet.Fernet` 加密后存入 `model_sources.api_key_encrypted`。新增环境变量：`MODEL_API_KEY_SECRET`（用于派生密钥；留空则由 `DB_PASSWORD + SERVICE_NAME` 派生 SHA-256 后 base64url）、`MODEL_FETCH_TIMEOUT_SECONDS`（默认 `10`）、`MODEL_MAX_RESPONSE_BYTES`（默认 `1048576`）、`MODEL_CATALOG_MAX`（默认 `500`），以及仅测试使用的 `MODEL_ALLOW_LOCALHOST_HTTP`（默认 `false`）。示例文件不含真实密钥；轮换派生密钥会使已存密钥无法解密。迁移 `0009` 建立 `model_sources` 与 `model_catalog`，均带 `identity_id` 与索引/唯一约束，目录通过外键级联删除。
+
+所有上游 HTTP 调用集中在 `app/models/client.py`：仅允许 https（测试可显式允许 localhost http），拒绝 URL userinfo，DNS 解析后拒绝私网/回环/链路本地/保留地址，禁用重定向，限制超时与响应体大小；失败不回显上游正文，只记录异常类型并写入固定安全文案。响应同时兼容 OpenAI `{"data":[...]}` 与 `{"models":[...]}`，去重、限量并按 id 排序。
+
+启用来源并选择模型后，对话和任务构造 `RunRequest` 时会用 `active_env_for_identity(identity_id)` 读取当前组织最新启用且 `supports_runtime=true` 的来源，解密 Key，按预设模板生成 `ANTHROPIC_AUTH_TOKEN`/`ANTHROPIC_BASE_URL` 及四个模型环境变量，并限定模型白名单；Qoder CN 只做配置与模型列表，不注入运行时。无来源或解密失败时完全保持原行为。`ClaudeAdapter` 在进程白名单环境之后合并这些值，DB 配置优先；Docker 通过 `--env-file` 传入，不把密钥拼进命令行。浏览器永远不能提交环境变量或进程程序名。天翼 `https://ai.ctaigw.cn/coding/v1/models` 尚未实测，创建来源时可用 `models_url` 覆盖。
+
 ## 约定与限制
 
 - 业务接口统一返回 `code`、`message`、`data` 和 `request_id`；`request_id` 由服务端生成，同时写入 `X-Request-ID` 响应头和 JSON 结构化日志。客户端传入的同名请求头不会被信任。

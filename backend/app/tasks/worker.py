@@ -17,10 +17,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from ..auth.context import current_identity
 from ..chat.storage import safe_category, safe_message
 from ..chat.usage import aggregate_usage
 from ..db import session as db_session
 from ..db.models import utc_now
+from ..models.runtime_env import active_env_for_identity
 from ..runtime.contracts import EventType, RunEvent, RunRequest, RunResult, Usage
 from ..runtime.errors import CapabilityUnsupported, PluginUnavailable, RuntimeValidationError
 from ..runtime.manager import RunHandle, RuntimeManager
@@ -297,6 +299,13 @@ class Worker:
             task = db.get(Task, task_id)
             return self._goal_prompt(task.goal, list(task.acceptance_criteria or []))
 
+    def _task_identity(self, task_id: str) -> str | None:
+        from ..db.models import Task
+
+        with db_session.SessionLocal() as db:
+            task = db.get(Task, task_id)
+            return task.identity_id if task is not None else None
+
     # ----- one claimed task ----------------------------------------------
 
     async def _execute(self, active: _Active) -> None:
@@ -341,15 +350,32 @@ class Worker:
             await self._end_before_start(active, reason)
             return
         goal = await asyncio.to_thread(self._task_goal, active.task_id)
-        request = RunRequest(
-            goal=goal,
-            workspace=active.workspace,
-            adapter=self.cfg.adapter,
-            environment=self.cfg.environment,
-            timeout_seconds=self.cfg.timeout_seconds,
-            model_id=self.cfg.model_id,
-            request_id=active.task_id,
-        )
+        # The worker has no request context. Bind the tenant recorded on the
+        # claimed task before resolving its model source, then reset it; a task
+        # with no stored identity keeps the original server-side configuration.
+        identity_id = await asyncio.to_thread(self._task_identity, active.task_id)
+        context_token = current_identity.set(identity_id) if identity_id else None
+        try:
+            if identity_id:
+                extra_env, source_model_id, allowed_model_ids = await asyncio.to_thread(
+                    active_env_for_identity, identity_id
+                )
+            else:
+                extra_env, source_model_id, allowed_model_ids = {}, None, []
+            request = RunRequest(
+                goal=goal,
+                workspace=active.workspace,
+                adapter=self.cfg.adapter,
+                environment=self.cfg.environment,
+                timeout_seconds=self.cfg.timeout_seconds,
+                model_id=source_model_id or self.cfg.model_id,
+                request_id=active.task_id,
+                extra_env=extra_env,
+                allowed_model_ids=allowed_model_ids or None,
+            )
+        finally:
+            if context_token is not None:
+                current_identity.reset(context_token)
         handle = await self._submit(active, request)
         if handle is None:
             return

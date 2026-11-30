@@ -116,6 +116,16 @@ class Settings(BaseSettings):
     auth_bootstrap_username: str = Field(default="admin", min_length=1, max_length=64)
     auth_bootstrap_password: str = ""
 
+    # 11 Model configuration. API keys are encrypted at rest; the secret is
+    # never logged or returned to the browser. Empty secret derives the key
+    # from DB_PASSWORD + SERVICE_NAME instead (see app/models/crypto.py).
+    model_api_key_secret: str = ""
+    model_fetch_timeout_seconds: float = Field(default=10.0, gt=0, le=120)
+    model_max_response_bytes: int = Field(default=1024 * 1024, ge=1024)
+    model_catalog_max: int = Field(default=500, ge=1, le=10000)
+    # Test-only escape hatch for httpx.MockTransport against localhost URLs.
+    model_allow_localhost_http: bool = False
+
     def database_url(self) -> str:
         user = quote_plus(self.db_user)
         password = quote_plus(self.db_password)

@@ -445,3 +445,58 @@ class AuthSession(Base):
     created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
 
 
+class ModelSource(Base):
+    """One tenant's model provider configuration. The key is Fernet ciphertext."""
+
+    __tablename__ = "model_sources"
+    __table_args__ = (
+        UniqueConstraint("identity_id", "name", name="uq_model_sources_identity_name"),
+        Index("ix_model_sources_identity_created", "identity_id", "created_at", "id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    identity_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    name: Mapped[str] = mapped_column(String(64), nullable=False)
+    preset: Mapped[str] = mapped_column(String(32), nullable=False)
+    cli_label: Mapped[str] = mapped_column(String(64), nullable=False)
+    base_url: Mapped[str] = mapped_column(String(512), nullable=False, default="")
+    models_url: Mapped[str] = mapped_column(String(512), nullable=False, default="")
+    # Fernet token only. Plaintext keys are never persisted or logged.
+    api_key_encrypted: Mapped[str] = mapped_column(Text, nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    selected_model_id: Mapped[str | None] = mapped_column(String(191), nullable=True)
+    last_fetched_at: Mapped[datetime | None] = mapped_column(_TIMESTAMP, nullable=True)
+    # A fixed, sanitized message. Upstream bodies are never stored.
+    last_error: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+
+
+class ModelCatalog(Base):
+    """The last successful model-list snapshot of one source."""
+
+    __tablename__ = "model_catalog"
+    __table_args__ = (
+        UniqueConstraint("source_id", "model_id", name="uq_model_catalog_source_model"),
+        Index("ix_model_catalog_source_model", "source_id", "model_id"),
+        Index("ix_model_catalog_identity_source", "identity_id", "source_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    identity_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    source_id: Mapped[str] = mapped_column(
+        String(32),
+        ForeignKey("model_sources.id", name="fk_model_catalog_source", ondelete="CASCADE"),
+        nullable=False,
+    )
+    model_id: Mapped[str] = mapped_column(String(191), nullable=False)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    description: Mapped[str] = mapped_column(String(512), nullable=False, default="")
+    context_length: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    supports_reasoning: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    available: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    checked_at: Mapped[datetime | None] = mapped_column(_TIMESTAMP, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+
+

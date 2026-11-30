@@ -71,6 +71,8 @@ class ClaudeAdapter(AgentAdapter):
         if request.session_ref:
             args.extend(["--resume", request.session_ref])
         env = whitelist_env(self.config)
+        # DB-backed configuration wins over process environment variables.
+        env.update(request.extra_env)
         return LaunchSpec(
             cli_id="claude",
             program=self.config.claude_program,

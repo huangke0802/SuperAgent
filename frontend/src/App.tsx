@@ -6,6 +6,7 @@ import { AutomationsView } from './components/AutomationsView'
 import { ChatWorkspace } from './components/ChatWorkspace'
 import { DeliverablesView } from './components/DeliverablesView'
 import { LoginView } from './components/LoginView'
+import { ModelsView } from './components/ModelsView'
 import { PersonalSettingsView } from './components/PersonalSettingsView'
 import { RegisterView } from './components/RegisterView'
 import { TasksView } from './components/TasksView'
@@ -70,7 +71,9 @@ function AdminView() {
           <p className="admin__sub">管理入口 · 尚未实现</p>
         </div>
         <div className="admin__body">
-          {section === 'overview' ? (
+          {section === 'models' ? (
+            <ModelsView />
+          ) : section === 'overview' ? (
             <div className="placeholder-grid">
               {ADMIN_SECTIONS.filter((item) => item.key !== 'overview').map((item) => (
                 <article className="panel-card" key={item.key}>

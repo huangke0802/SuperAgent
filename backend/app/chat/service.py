@@ -13,9 +13,11 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
 
+from ..auth.context import current_identity
 from ..core.config import Settings
 from ..db import session as db_session
 from ..db.models import utc_now
+from ..models.runtime_env import active_env_for_identity
 from ..runtime.adapters import ADAPTER_FACTORIES
 from ..runtime.config import RuntimeConfig
 from ..runtime.contracts import EventType, RunEvent, RunRequest, RunResult, Usage
@@ -368,6 +370,15 @@ class ChatService:
         collector = _Collector(self.cfg.max_reply_bytes)
         handle: RunHandle | None = None
         try:
+            # A background turn without a bound identity keeps the original
+            # server-side configuration; the browser never supplies model data.
+            identity_id = current_identity.get()
+            if identity_id:
+                extra_env, source_model_id, allowed_model_ids = await asyncio.to_thread(
+                    active_env_for_identity, identity_id
+                )
+            else:
+                extra_env, source_model_id, allowed_model_ids = {}, None, []
             request = RunRequest(
                 goal=record.content,
                 workspace=record.workspace,
@@ -377,8 +388,10 @@ class ChatService:
                     self.cfg.timeout_seconds, self.runtime.config.timeout_seconds
                 ),
                 session_ref=record.session_ref,
-                model_id=self.cfg.model_id,
+                model_id=source_model_id or self.cfg.model_id,
                 request_id=record.request_id,
+                extra_env=extra_env,
+                allowed_model_ids=allowed_model_ids or None,
             )
             # Write-ahead: the run is handed over only once the database says so.
             # Otherwise a restart could not tell it from a run whose CLI is alive.

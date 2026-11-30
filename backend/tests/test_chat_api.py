@@ -29,6 +29,8 @@ def test_migration_creates_chat_tables_on_empty_database(chat_database) -> None:
         "organizations",
         "users",
         "auth_sessions",
+        "model_sources",
+        "model_catalog",
     } <= tables
     with chat_database.connect() as connection:
         version = connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
@@ -60,7 +62,7 @@ def test_migration_creates_chat_tables_on_empty_database(chat_database) -> None:
                 "AND COLUMN_NAME = 'deleted_at'"
             )
         ).one()
-    assert version == "0008"
+    assert version == "0009"
     # The write-ahead marker: absent for every run that was never handed over.
     assert tuple(column) == ("YES", 6)
     assert tuple(request_column) == ("YES",)

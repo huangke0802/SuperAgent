@@ -71,6 +71,9 @@ class RunRequest:
     model_id: str | None = None
     context_materials: tuple[str, ...] = ()
     request_id: str | None = None
+    # Database-backed model configuration. Never logged, never sent by the browser.
+    extra_env: dict[str, str] = field(default_factory=dict)
+    allowed_model_ids: list[str] | None = None
 
 
 @dataclass(frozen=True, slots=True)

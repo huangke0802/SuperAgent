@@ -130,8 +130,17 @@ class DockerPlugin(EnvironmentPlugin):
             f"--volume={workspace}:/workspace:rw",
             "--workdir=/workspace",
         ]
-        for key, value in spec.env.items():
-            command.append(f"--env={key}={value}")
+        if spec.env:
+            # Pass values through a host-side file, never as --env=KEY=VALUE
+            # arguments where API keys would be visible in the process list.
+            env_file = tempdir / "env"
+            lines = [
+                f"{key}={value}".replace("\r", "").replace("\n", " ")
+                for key, value in spec.env.items()
+            ]
+            env_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            env_file.chmod(0o600)
+            command.append(f"--env-file={env_file}")
         command.extend([self.config.docker_image, spec.program, *spec.args])
 
         try:

@@ -12,7 +12,7 @@ from fastapi.exceptions import RequestValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from .api.routes import auth, automations, chat, health, tasks
+from .api.routes import auth, automations, chat, health, models, tasks
 from .automation.config import automation_config_from
 from .automation.errors import AutomationError
 from .automation.service import AutomationService
@@ -24,6 +24,7 @@ from .chat.service import ChatService, chat_config_from
 from .core.config import settings
 from .core.logging import configure_logging
 from .core.responses import failure, request_id_for
+from .models.errors import ModelError
 from .runtime.config import runtime_config_from_settings
 from .runtime.registry import build_manager
 from .tasks.config import task_config_from
@@ -120,6 +121,8 @@ def create_app(*, chat_enabled: bool = True) -> FastAPI:
     app.include_router(health.router, prefix="/api/v1")
     # Auth is part of the API contract even with chat services switched off.
     app.include_router(auth.router, prefix="/api/v1")
+    # Model configuration only needs the database and the identity context.
+    app.include_router(models.router, prefix="/api/v1")
     app.router.lifespan_context = application_lifespan(chat_enabled=chat_enabled)
     if chat_enabled:
         app.include_router(chat.router, prefix="/api/v1")
@@ -142,6 +145,10 @@ def create_app(*, chat_enabled: bool = True) -> FastAPI:
     async def automation_error_handler(request: Request, exc: AutomationError) -> Any:
         return failure(request, exc.status_code, exc.code, exc.message, exc.data)
 
+    @app.exception_handler(ModelError)
+    async def model_error_handler(request: Request, exc: ModelError) -> Any:
+        return failure(request, exc.status_code, exc.code, exc.message, exc.data)
+
     @app.middleware("http")
     async def request_context(request: Request, call_next):
         request.state.request_id = uuid.uuid4().hex
@@ -161,6 +168,8 @@ def create_app(*, chat_enabled: bool = True) -> FastAPI:
             response = await call_next(request)
         except AuthError as exc:
             # Do not let the outer middleware turn a known auth failure into 500.
+            response = failure(request, exc.status_code, exc.code, exc.message, exc.data)
+        except ModelError as exc:
             response = failure(request, exc.status_code, exc.code, exc.message, exc.data)
         except Exception as exc:
             logger.error(

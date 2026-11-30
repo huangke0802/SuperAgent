@@ -343,7 +343,12 @@ class RuntimeManager:
         if request.model_id:
             if not adapter.capabilities.supports_model_id:
                 raise CapabilityUnsupported("adapter does not support model_id")
-            if request.model_id not in self.config.allowed_model_ids:
+            allowed_model_ids = (
+                request.allowed_model_ids
+                if request.allowed_model_ids
+                else self.config.allowed_model_ids
+            )
+            if request.model_id not in allowed_model_ids:
                 raise CapabilityUnsupported("model_id is not in the server allowlist")
         if request.session_ref and not (
             adapter.capabilities.supports_session_resume
