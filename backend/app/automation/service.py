@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+from ..auth.context import current_identity
 from ..db import session as db_session
 from ..tasks.service import TaskService
 from ..tasks.storage import (
@@ -32,6 +33,7 @@ from .storage import (
     due_ids,
     get_automation,
     get_run,
+    identity_of,
     last_created_run,
     list_automations,
     list_item,
@@ -134,7 +136,17 @@ class AutomationService:
         created = 0
         for automation_id in ids:
             try:
-                if await asyncio.to_thread(self._fire, automation_id, now):
+                identity = await asyncio.to_thread(self._identity_of, automation_id)
+                if identity is None:
+                    continue
+                # The scanner has no ambient request identity. Bind this firing
+                # to its owner so the created Task uses the right scope.
+                token = current_identity.set(identity)
+                try:
+                    fired = await asyncio.to_thread(self._fire, automation_id, now)
+                finally:
+                    current_identity.reset(token)
+                if fired:
                     created += 1
             except asyncio.CancelledError:
                 raise
@@ -153,6 +165,10 @@ class AutomationService:
     def _due_ids(self, now: datetime) -> list[str]:
         with db_session.SessionLocal() as db:
             return due_ids(db, now, self.cfg.scan_batch)
+
+    def _identity_of(self, automation_id: str) -> str | None:
+        with db_session.SessionLocal() as db:
+            return identity_of(db, automation_id)
 
     def _fire(self, automation_id: str, now: datetime) -> bool:
         """Process one due point. Task, decision and next time commit together."""

@@ -3,15 +3,18 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Body, Request
+from fastapi import APIRouter, Body, Depends, Request
 from fastapi.responses import StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
+from ...auth.deps import require_identity
 from ...chat.errors import ChatError
 from ...chat.service import ChatService
 from ...core.responses import request_id_for, success
 
-router = APIRouter(prefix="/chat", tags=["chat"])
+router = APIRouter(
+    prefix="/chat", tags=["chat"], dependencies=[Depends(require_identity)]
+)
 
 SSE_HEADERS = {
     "Cache-Control": "no-cache, no-store",

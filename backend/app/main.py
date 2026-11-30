@@ -9,12 +9,16 @@ from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
+from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from .api.routes import automations, chat, health, tasks
+from .api.routes import auth, automations, chat, health, tasks
 from .automation.config import automation_config_from
 from .automation.errors import AutomationError
 from .automation.service import AutomationService
+from .auth.errors import AuthError
+from .auth.security import CSRF_HEADER, CSRF_HEADER_VALUE, SESSION_COOKIE_NAME
+from .auth.service import bootstrap_legacy_identity
 from .chat.errors import ChatError
 from .chat.service import ChatService, chat_config_from
 from .core.config import settings
@@ -95,14 +99,36 @@ async def chat_lifespan(app: FastAPI) -> AsyncIterator[None]:
             )
 
 
+def application_lifespan(*, chat_enabled: bool):
+    """Auth bootstrap always runs; chat services only when chat is enabled."""
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        if settings.auth_enabled:
+            await run_in_threadpool(bootstrap_legacy_identity)
+        if chat_enabled:
+            async with chat_lifespan(app):
+                yield
+        else:
+            yield
+
+    return lifespan
+
+
 def create_app(*, chat_enabled: bool = True) -> FastAPI:
     app = FastAPI(title="SuperAgent API", version="0.1.0")
     app.include_router(health.router, prefix="/api/v1")
+    # Auth is part of the API contract even with chat services switched off.
+    app.include_router(auth.router, prefix="/api/v1")
+    app.router.lifespan_context = application_lifespan(chat_enabled=chat_enabled)
     if chat_enabled:
         app.include_router(chat.router, prefix="/api/v1")
         app.include_router(tasks.router, prefix="/api/v1")
         app.include_router(automations.router, prefix="/api/v1")
-        app.router.lifespan_context = chat_lifespan
+
+    @app.exception_handler(AuthError)
+    async def auth_error_handler(request: Request, exc: AuthError) -> Any:
+        return failure(request, exc.status_code, exc.code, exc.message, exc.data)
 
     @app.exception_handler(ChatError)
     async def chat_error_handler(request: Request, exc: ChatError) -> Any:
@@ -119,9 +145,23 @@ def create_app(*, chat_enabled: bool = True) -> FastAPI:
     @app.middleware("http")
     async def request_context(request: Request, call_next):
         request.state.request_id = uuid.uuid4().hex
+        if (
+            settings.auth_enabled
+            and request.method not in {"GET", "HEAD", "OPTIONS"}
+            and request.cookies.get(SESSION_COOKIE_NAME)
+            and request.headers.get(CSRF_HEADER) != CSRF_HEADER_VALUE
+        ):
+            response = failure(
+                request, 403, "CSRF_REJECTED", "请求缺少必要的安全校验头"
+            )
+            response.headers["X-Request-ID"] = request.state.request_id
+            return response
         started = time.perf_counter()
         try:
             response = await call_next(request)
+        except AuthError as exc:
+            # Do not let the outer middleware turn a known auth failure into 500.
+            response = failure(request, exc.status_code, exc.code, exc.message, exc.data)
         except Exception as exc:
             logger.error(
                 "unhandled exception",

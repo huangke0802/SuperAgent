@@ -3,10 +3,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..auth.context import identity_for
+
 
 @dataclass(frozen=True)
 class ChatConfig:
-    identity_id: str
+    default_identity_id: str
     agent_id: str
     default_title: str
     max_message_bytes: int
@@ -20,6 +22,10 @@ class ChatConfig:
     workspace_root: Path
     resume_supported: bool
     cli_env_key: str
+
+    @property
+    def identity_id(self) -> str:
+        return identity_for(self.default_identity_id)
 
     @property
     def workspace_base(self) -> Path:

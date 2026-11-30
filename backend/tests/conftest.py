@@ -7,6 +7,7 @@ from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 from sqlalchemy.exc import SQLAlchemyError
 
+from app.core.config import settings
 from app.db.session import get_db
 from app.main import create_app
 
@@ -18,6 +19,12 @@ class StubSession:
     def execute(self, statement):  # noqa: ANN001, ARG002
         if self.fail:
             raise SQLAlchemyError("connection string with secret-password")
+
+
+@pytest.fixture(autouse=True)
+def auth_disabled_by_default(monkeypatch) -> None:
+    """Legacy chat/task/automation tests must not need a login session."""
+    monkeypatch.setattr(settings, "auth_enabled", False)
 
 
 def build_client(fail_database: bool = False, extra_app=None) -> TestClient:

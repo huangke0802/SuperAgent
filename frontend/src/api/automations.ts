@@ -1,4 +1,4 @@
-import { ChatApiError, describeError } from './chat.ts'
+import { ChatApiError, describeError, notifyAuthFailure } from './chat.ts'
 
 export type AutomationType = 'once' | 'recurring'
 export type AutomationRunResult = 'created' | 'skipped'
@@ -80,7 +80,13 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   try {
     response = await fetch(`${API}${path}`, {
       ...init,
-      headers: { Accept: 'application/json', 'Content-Type': 'application/json', ...init.headers },
+      credentials: 'include',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'SuperAgent',
+        ...init.headers,
+      },
     })
   } catch (error) {
     if (error instanceof DOMException && error.name === 'AbortError') throw error
@@ -93,6 +99,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     body = null
   }
   if (!response.ok || !body || body.code !== 'OK') {
+    notifyAuthFailure(response.status, body?.code ?? undefined)
     throw new ChatApiError({
       status: response.status,
       code: body?.code ?? `HTTP_${response.status}`,

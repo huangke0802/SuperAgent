@@ -532,6 +532,14 @@ Automation 只决定“何时创建普通 Task”：员工保存目标、验收�
 
 本次全量回归：后端 `117 passed, 4 skipped`（跳过的是需要 Docker Engine 与 Mock 镜像的容器契约测试），前端 `npm run build` 通过、`npm test` `39 passed`。新增测试覆盖时间偏移、夏令时跳过与回拨、日期/星期 OR、五年无结果、接口与身份范围、版本递增、预览不递增、编辑启停不跳过到期点、同事务创建与回滚、重复扫描、漏跑补一次、重叠跳过、中断核查幂等、错误游标和模板失效。**未执行**：真实等待到点的浏览器演示、真实企业数据源、多实例、真实通知和真实 Claude Code。
 
+## 组织注册与登录（第 10 节）
+
+后端在 `/api/v1/auth` 无条件提供 `register`、`login`、`me`、`logout` 和 `change-password`，即使 `chat_enabled=False` 也注册这些路由。迁移 `0008` 建立 `organizations`、`users`、`auth_sessions`：组织 `identity_id` 默认等于 slug，登录成功后由 `ContextVar` 把该身份传给 chat/tasks/automations 的现有存储层；后台 Worker/Scanner 未设置该值时继续使用 `CHAT_IDENTITY_ID`。启动时若 `AUTH_ENABLED=true`，会把 `CHAT_IDENTITY_ID` 对应的遗留组织补建出来，以保留已有对话、任务和自动化数据；只有显式配置 `AUTH_BOOTSTRAP_PASSWORD` 才会创建或更新该组织的管理员密码，密码不在代码或示例中硬编码。
+
+注册体为 `organization_name`（2～64 字符）与 `organization_slug`（3～32 位小写字母、数字、连字符，首尾不能是连字符）。注册创建组织及同名管理员用户，系统生成临时密码只在本次响应中返回一次，不写日志；slug 重复返回 `409 ORGANIZATION_EXISTS`，不泄露其他组织信息。登录失败统一返回 `401 AUTH_INVALID_CREDENTIALS` 与“组织、用户名或密码不正确”，不区分组织/用户/密码错误。登录写入 `sa_session` Cookie（`HttpOnly`、`SameSite=Strict`、`Path=/`、按配置 `Secure`、`Max-Age` 等于会话 TTL），数据库只存 token 的 SHA-256 哈希；密码使用 `pbkdf2_sha256$240000$<salt>$<hash>` 存储并常量时间比较。所有注册/登录用户首次登录必须调用 `change-password` 改密（新密码至少 8 位，两次不一致返回 `422 PASSWORD_MISMATCH`，当前密码错误返回 `401 AUTH_INVALID_CURRENT_PASSWORD`），在此之前业务 API 一律返回 `403 PASSWORD_CHANGE_REQUIRED`；改密成功后撤销该用户的其他会话、保留当前会话。
+
+开启鉴权且请求携带 `sa_session` 时，所有非 GET/HEAD/OPTIONS 请求必须带 `X-Requested-With: SuperAgent`，否则返回 `403 CSRF_REJECTED`；没有 Cookie 的登录/注册请求不受此限制。新增环境变量：`AUTH_ENABLED`（默认 `true`）、`AUTH_SESSION_TTL_SECONDS`（默认 `86400`）、`AUTH_COOKIE_SECURE`（默认 `false`，HTTPS 部署设为 `true`）、`AUTH_BOOTSTRAP_USERNAME`（默认 `admin`）、`AUTH_BOOTSTRAP_PASSWORD`（默认空，不创建初始用户）。测试使用临时 SQLite 文件，不连接开发库；`cd backend && .venv/bin/python -m pytest -q tests/test_auth_api.py tests/test_contract.py` 已通过。
+
 ## 约定与限制
 
 - 业务接口统一返回 `code`、`message`、`data` 和 `request_id`；`request_id` 由服务端生成，同时写入 `X-Request-ID` 响应头和 JSON 结构化日志。客户端传入的同名请求头不会被信任。

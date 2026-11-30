@@ -1,4 +1,4 @@
-import { ChatApiError, describeError } from './chat.ts'
+import { ChatApiError, describeError, notifyAuthFailure } from './chat.ts'
 
 export type TaskStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted'
 export type ReviewStatus = 'pending' | 'accepted' | 'changes_requested'
@@ -103,7 +103,13 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   try {
     response = await fetch(`${TASKS}${path}`, {
       ...init,
-      headers: { Accept: 'application/json', 'Content-Type': 'application/json', ...init.headers },
+      credentials: 'include',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'SuperAgent',
+        ...init.headers,
+      },
     })
   } catch {
     throw new ChatApiError({ status: 0, code: 'NETWORK_ERROR', message: '无法连接后端', requestId: null })
@@ -115,6 +121,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     body = null
   }
   if (!response.ok || !body || body.code !== 'OK') {
+    notifyAuthFailure(response.status, body?.code ?? undefined)
     throw new ChatApiError({
       status: response.status,
       code: body?.code ?? `HTTP_${response.status}`,

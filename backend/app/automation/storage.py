@@ -100,6 +100,13 @@ def due_ids(db, now: datetime, limit: int) -> list[str]:  # noqa: ANN001
     return list(rows)
 
 
+def identity_of(db, automation_id: str) -> str | None:  # noqa: ANN001
+    """Owner of one plan, used by the scanner to scope a firing."""
+    return db.scalar(
+        select(Automation.identity_id).where(Automation.id == automation_id)
+    )
+
+
 def run_for_point(db, automation_id: str, scheduled_at: datetime) -> AutomationRun | None:  # noqa: ANN001
     return db.scalar(
         select(AutomationRun).where(

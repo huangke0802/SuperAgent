@@ -2,15 +2,16 @@ from __future__ import annotations
 
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Body, Query, Request
+from fastapi import APIRouter, Body, Depends, Query, Request
 from starlette.concurrency import run_in_threadpool
 
 from ...automation.config import RUNS_PAGE_DEFAULT, RUNS_PAGE_MAX
 from ...automation.errors import AutomationError
 from ...automation.service import AutomationService
+from ...auth.deps import require_identity
 from ...core.responses import success
 
-router = APIRouter(tags=["automations"])
+router = APIRouter(tags=["automations"], dependencies=[Depends(require_identity)])
 
 
 def service_for(request: Request) -> AutomationService:

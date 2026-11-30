@@ -2,16 +2,17 @@ from __future__ import annotations
 
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Body, Query, Request
+from fastapi import APIRouter, Body, Depends, Query, Request
 from fastapi.responses import FileResponse
 from starlette.concurrency import run_in_threadpool
 
+from ...auth.deps import require_identity
 from ...core.responses import success
 from ...tasks.config import EVENTS_PAGE_DEFAULT, EVENTS_PAGE_MAX
 from ...tasks.errors import TaskError
 from ...tasks.service import TaskService
 
-router = APIRouter(tags=["tasks"])
+router = APIRouter(tags=["tasks"], dependencies=[Depends(require_identity)])
 
 
 def service_for(request: Request) -> TaskService:

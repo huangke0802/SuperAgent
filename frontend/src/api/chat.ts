@@ -127,12 +127,35 @@ export class ChatApiError extends Error {
 
 const CHAT = '/api/v1/chat'
 
+export const UNAUTHORIZED_EVENT = 'superagent:unauthorized'
+export const PASSWORD_CHANGE_REQUIRED_EVENT = 'superagent:password-change-required'
+
+/** Shared auth signals for all business API modules. */
+export function notifyAuthFailure(status: number, code?: string): void {
+  if (typeof window === 'undefined') return
+  if (status === 401) window.dispatchEvent(new CustomEvent(UNAUTHORIZED_EVENT))
+  if (status === 403 && code === 'PASSWORD_CHANGE_REQUIRED') {
+    window.dispatchEvent(new CustomEvent(PASSWORD_CHANGE_REQUIRED_EVENT))
+  }
+}
+
+/** Backwards-compatible helper for callers that only know the HTTP status. */
+export function notifyUnauthorized(status: number): void {
+  notifyAuthFailure(status)
+}
+
 async function request<T>(path: string, init: RequestInit): Promise<T> {
   let response: Response
   try {
     response = await fetch(`${CHAT}${path}`, {
       ...init,
-      headers: { Accept: 'application/json', 'Content-Type': 'application/json', ...init.headers },
+      credentials: 'include',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'SuperAgent',
+        ...init.headers,
+      },
     })
   } catch (error) {
     if (error instanceof DOMException && error.name === 'AbortError') throw error
@@ -145,6 +168,7 @@ async function request<T>(path: string, init: RequestInit): Promise<T> {
     body = null
   }
   if (!response.ok || !body || body.code !== 'OK') {
+    notifyAuthFailure(response.status, body?.code ?? undefined)
     throw new ChatApiError({
       status: response.status,
       code: body?.code ?? `HTTP_${response.status}`,
@@ -329,7 +353,12 @@ export async function sendMessage(
   try {
     response = await fetch(`${CHAT}/sessions/${sessionId}/messages`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+        'X-Requested-With': 'SuperAgent',
+      },
       body: JSON.stringify({ content }),
       signal,
     })
@@ -350,6 +379,7 @@ export async function sendMessage(
     } catch {
       body = null
     }
+    notifyAuthFailure(response.status, body?.code ?? undefined)
     throw new ChatApiError({
       status: response.status,
       code: body?.code ?? `HTTP_${response.status}`,

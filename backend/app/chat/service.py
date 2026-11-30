@@ -66,7 +66,7 @@ def chat_config_from(settings: Settings, runtime_config: RuntimeConfig) -> ChatC
     )
     allowed_models = sorted(runtime_config.allowed_model_ids)
     return ChatConfig(
-        identity_id=settings.chat_identity_id,
+        default_identity_id=settings.chat_identity_id,
         agent_id=settings.chat_agent_id,
         default_title=settings.chat_default_title,
         max_message_bytes=settings.chat_max_message_bytes,
@@ -305,10 +305,19 @@ class ChatService:
             session = get_session(db, self.cfg, session_id)
             return session_payload(session, self._status_override(session_id))
 
+    def _require_session_owner(self, session_id: str) -> None:
+        with db_session.SessionLocal() as db:
+            get_session(db, self.cfg, session_id)
+
+    async def _verify_session_owner(self, session_id: str) -> None:
+        """Check ownership before touching any in-memory, session-keyed state."""
+        await asyncio.to_thread(self._require_session_owner, session_id)
+
     # ----- one send -------------------------------------------------------
 
     async def send(self, session_id: str, content: str, request_id: str | None) -> ActiveTurn:
         """Record the send, queue `accepted`, and leave the turn ready to start."""
+        await self._verify_session_owner(session_id)
         if session_id in self._save_failed:
             raise session_busy(
                 "save_failed", {"code": "save_failed", "message": safe_message("save_failed")}
@@ -687,6 +696,7 @@ class ChatService:
 
     async def stop(self, session_id: str) -> dict[str, Any]:
         """Register a stop request and forward it once to the current handle."""
+        await self._verify_session_owner(session_id)
         send_now = False
         turn = await self._active_turn(session_id)
         if turn is not None:

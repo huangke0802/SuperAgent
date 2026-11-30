@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..auth.context import identity_for
 from ..core.config import APP_ROOT, Settings
 from ..runtime.config import RuntimeConfig
 
@@ -26,7 +27,7 @@ class TaskConfig:
     never disagree.
     """
 
-    identity_id: str
+    default_identity_id: str
     adapter: str
     environment: str
     model_id: str | None
@@ -57,6 +58,10 @@ class TaskConfig:
     allowed_env_keys: tuple[str, ...] = ()
 
     @property
+    def identity_id(self) -> str:
+        return identity_for(self.default_identity_id)
+
+    @property
     def workspace_base(self) -> Path:
         return self.workspace_root / "tasks"
 
@@ -74,7 +79,7 @@ def task_config_from(settings: Settings, runtime_config: RuntimeConfig) -> TaskC
     if not root.is_absolute():
         root = APP_ROOT / root
     return TaskConfig(
-        identity_id=settings.chat_identity_id,
+        default_identity_id=settings.chat_identity_id,
         adapter=runtime_config.adapter_name,
         environment=runtime_config.environment_name,
         model_id=allowed_models[0] if len(allowed_models) == 1 else None,

@@ -1,10 +1,22 @@
-import { useCallback, useState } from 'react'
+import { useCallback, useEffect, useState, type MouseEvent } from 'react'
+import { fetchMe, logout, type AuthIdentity } from './api/auth.ts'
+import { PASSWORD_CHANGE_REQUIRED_EVENT, UNAUTHORIZED_EVENT } from './api/chat.ts'
+import { rememberOrganization } from './auth-storage.ts'
 import { AutomationsView } from './components/AutomationsView'
 import { ChatWorkspace } from './components/ChatWorkspace'
 import { DeliverablesView } from './components/DeliverablesView'
+import { LoginView } from './components/LoginView'
+import { PersonalSettingsView } from './components/PersonalSettingsView'
+import { RegisterView } from './components/RegisterView'
 import { TasksView } from './components/TasksView'
+import { buildHref, navigate, useRoute } from './router.ts'
 
 type ViewKey = 'workspace' | 'tasks' | 'automations' | 'deliverables' | 'admin'
+
+type AuthState =
+  | { status: 'loading' }
+  | { status: 'anonymous' }
+  | { status: 'authenticated'; identity: AuthIdentity }
 
 const NAV_ITEMS: { key: ViewKey; label: string }[] = [
   { key: 'workspace', label: '工作台' },
@@ -26,7 +38,7 @@ type AdminKey = (typeof ADMIN_SECTIONS)[number]['key']
 
 const ADMIN_PLACEHOLDERS: Record<AdminKey, string> = {
   overview: '概览数据尚未实现，不展示示例统计。',
-  users: '用户与额度管理尚未实现；本阶段不提供登录与授权。',
+  users: '当前不提供用户管理。',
   agents: 'Agent 配置尚未实现，不展示虚构的 Agent 账号。',
   models: '模型配置尚未实现，不展示示例密钥或模型状态。',
   usage: '用量统计尚未实现；未知用量不会按零展示。',
@@ -80,10 +92,82 @@ function AdminView() {
 }
 
 export default function App() {
+  const route = useRoute()
+  const [auth, setAuth] = useState<AuthState>({ status: 'loading' })
+  const [justChangedPassword, setJustChangedPassword] = useState(false)
   const [view, setView] = useState<ViewKey>('workspace')
   const [taskGoal, setTaskGoal] = useState<string | null>(null)
   const [taskSourceSessionId, setTaskSourceSessionId] = useState<string | null>(null)
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null)
+
+  useEffect(() => {
+    let active = true
+    fetchMe()
+      .then((identity) => {
+        if (!active) return
+        rememberOrganization(identity.organization_slug)
+        setAuth({ status: 'authenticated', identity })
+      })
+      .catch(() => {
+        if (!active) return
+        // Any failure means there is no usable session; the login page is safe.
+        setAuth({ status: 'anonymous' })
+      })
+    return () => {
+      active = false
+    }
+  }, [])
+
+  useEffect(() => {
+    if (
+      justChangedPassword &&
+      auth.status === 'authenticated' &&
+      !auth.identity.must_change_password
+    ) {
+      setJustChangedPassword(false)
+      navigate('/', { replace: true })
+      return
+    }
+    if (auth.status === 'loading') return
+    if (auth.status === 'anonymous') {
+      if (route.name !== 'login' && route.name !== 'register') navigate('/login', { replace: true })
+      return
+    }
+    if (auth.identity.must_change_password) {
+      if (route.name !== 'profile') navigate('/settings/profile', { replace: true })
+      return
+    }
+    if (route.name === 'login' || route.name === 'register') navigate('/', { replace: true })
+  }, [auth, route.name, justChangedPassword])
+
+  useEffect(() => {
+    const onUnauthorized = () => {
+      setAuth({ status: 'anonymous' })
+      navigate('/login', { replace: true })
+    }
+    const onPasswordChangeRequired = () => {
+      setAuth((previous) =>
+        previous.status === 'authenticated'
+          ? {
+              status: 'authenticated',
+              identity: { ...previous.identity, must_change_password: true },
+            }
+          : previous,
+      )
+      navigate('/settings/profile', { replace: true })
+    }
+    window.addEventListener(UNAUTHORIZED_EVENT, onUnauthorized)
+    window.addEventListener(PASSWORD_CHANGE_REQUIRED_EVENT, onPasswordChangeRequired)
+    return () => {
+      window.removeEventListener(UNAUTHORIZED_EVENT, onUnauthorized)
+      window.removeEventListener(PASSWORD_CHANGE_REQUIRED_EVENT, onPasswordChangeRequired)
+    }
+  }, [])
+
+  const markPasswordChanged = useCallback((identity: AuthIdentity) => {
+    setAuth({ status: 'authenticated', identity })
+    setJustChangedPassword(true)
+  }, [])
 
   const openTask = useCallback((taskId: string) => {
     setSelectedTaskId(taskId)
@@ -102,15 +186,54 @@ export default function App() {
     setTaskSourceSessionId(null)
   }, [])
 
+  const openProfile = (event: MouseEvent<HTMLAnchorElement>) => {
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+    event.preventDefault()
+    navigate('/settings/profile')
+  }
+
+  const handleLogout = async () => {
+    try {
+      await logout()
+    } finally {
+      setAuth({ status: 'anonymous' })
+      navigate('/login', { replace: true })
+    }
+  }
+
+  if (auth.status === 'loading') {
+    return <div className="auth-loading">正在检查登录状态…</div>
+  }
+
+  if (route.name === 'login') {
+    return (
+      <LoginView
+        onAuthenticated={(identity) => setAuth({ status: 'authenticated', identity })}
+      />
+    )
+  }
+
+  if (route.name === 'register') return <RegisterView />
+
+  if (auth.status === 'anonymous') return null
+
+  if (route.name === 'profile') {
+    return (
+      <PersonalSettingsView identity={auth.identity} onPasswordChanged={markPasswordChanged} />
+    )
+  }
+
   return (
     <>
       <header className="topbar">
         <div className="brand">
           <a
             className="brand__home"
-            href="#workspace"
+            href={buildHref('/')}
             aria-label="SuperAgent 工作台"
             onClick={(event) => {
+              if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)
+                return
               event.preventDefault()
               setView('workspace')
             }}
@@ -135,8 +258,26 @@ export default function App() {
             </button>
           ))}
         </nav>
-        <div className="topbar__right">
-          <span className="demo-muted">教学版 · 无需登录</span>
+        <div className="topbar__right topbar__account">
+          <span className="topbar__identity">
+            <span className="topbar__org">{auth.identity.organization_slug}</span>
+            <span className="topbar__identity-separator"> / </span>
+            {auth.identity.username}
+          </span>
+          <a
+            className="cv-button cv-button--ghost cv-button--sm"
+            href={buildHref('/settings/profile')}
+            onClick={openProfile}
+          >
+            个人设置
+          </a>
+          <button
+            className="cv-button cv-button--ghost cv-button--sm"
+            type="button"
+            onClick={handleLogout}
+          >
+            退出
+          </button>
         </div>
       </header>
       <div

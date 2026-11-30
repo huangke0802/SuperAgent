@@ -107,6 +107,15 @@ class Settings(BaseSettings):
     automation_scan_batch: int = Field(default=20, ge=1, le=200)
     automation_max_review_note_chars: int = Field(default=2000, ge=1, le=2000)
 
+    # 10 Auth: organization logins and session cookies. Passwords are never
+    # configured here except the optional bootstrap value, which is hashed at
+    # startup and must be changed on first login.
+    auth_enabled: bool = True
+    auth_session_ttl_seconds: int = Field(default=86400, ge=1, le=30 * 86400)
+    auth_cookie_secure: bool = False
+    auth_bootstrap_username: str = Field(default="admin", min_length=1, max_length=64)
+    auth_bootstrap_password: str = ""
+
     def database_url(self) -> str:
         user = quote_plus(self.db_user)
         password = quote_plus(self.db_password)

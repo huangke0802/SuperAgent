@@ -384,3 +384,64 @@ class AutomationRun(Base):
     created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
 
 
+class Organization(Base):
+    """A tenant. Its identity_id is the scope used by all existing data rows."""
+
+    __tablename__ = "organizations"
+    __table_args__ = (
+        UniqueConstraint("identity_id", name="uq_organizations_identity"),
+        UniqueConstraint("slug", name="uq_organizations_slug"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    name: Mapped[str] = mapped_column(String(64), nullable=False)
+    slug: Mapped[str] = mapped_column(String(32), nullable=False)
+    identity_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+
+
+class User(Base):
+    """A login inside one organization. Password hashes are never returned."""
+
+    __tablename__ = "users"
+    __table_args__ = (
+        UniqueConstraint("organization_id", "username", name="uq_users_org_username"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    organization_id: Mapped[str] = mapped_column(
+        String(32),
+        ForeignKey("organizations.id", name="fk_users_organization"),
+        nullable=False,
+    )
+    username: Mapped[str] = mapped_column(String(64), nullable=False)
+    password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
+    is_admin: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    must_change_password: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True
+    )
+    created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+
+
+class AuthSession(Base):
+    """A login session. Only the SHA-256 hash of the bearer token is stored."""
+
+    __tablename__ = "auth_sessions"
+    __table_args__ = (
+        UniqueConstraint("token_hash", name="uq_auth_sessions_token_hash"),
+        Index("ix_auth_sessions_user_expires", "user_id", "expires_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    user_id: Mapped[str] = mapped_column(
+        String(32),
+        ForeignKey("users.id", name="fk_auth_sessions_user"),
+        nullable=False,
+    )
+    expires_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+    revoked_at: Mapped[datetime | None] = mapped_column(_TIMESTAMP, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+
+
