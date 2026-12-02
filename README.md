@@ -591,12 +591,26 @@ docker compose --profile cli run --rm cli-runtime claude --version
 
 草案 HTTP 接口在 `/api/v1/chat/sessions/{session_id}/task-drafts`：`GET /task-drafts`、`POST /{draft_id}/confirm|cancel|continue`；`continue` 在返回 SSE 前完成全部校验，错误为普通 JSON。Skill 接口在 `/api/v1/skills`，服务端身份定租户、软删除、列表省略 `content`，只保存文本，不执行也不自动加载。
 
+## 数字员工与 Agent 协调（第 12 节）
+
+迁移 `0013` 把第 07 节固定教学 Agent 保存为真实的 `standard` Agent，并保留原 Session ID、消息、Chat Run、CLI Session 引用、Task 来源会话和工作区引用；同时按身份幂等初始化一个平台 `super` Agent 及默认 Session。旧标识到新实体的映射以原 `chat_sessions.agent_id` 作为稳定 `agent_id`，迁移重复执行不会创建第二个实体；冲突时停止，不合并或覆盖数据。
+
+Agent 按 `agent_id` 区分（名称可相同），保存 `kind`（`standard` / `super`）、名称、角色说明、工作方式、头像、模型模式（`default` / `pinned`）、服务端允许的配置引用、`agent_revision` 和软删除时间。`pinned` 只能引用当前身份已启用的 CLI/Provider 绑定，`default` 不接收固定引用；Skill 与 Connector 绑定只能选择当前可见、未删除或启用的资源，且 Connector 工具范围仍受服务端允许列表限制。客户端不能设置 `kind`、owner、工作区路径、可执行文件或凭据；SuperAgent 只能由服务端初始化，不能由浏览器删除。
+
+Agent 接口在 `/api/v1/agents`：`GET ""` 返回当前身份可见的 Agent 与当前 Session 摘要，`POST ""` 创建普通 Agent 及首个 Session，`GET/PUT/DELETE /{id}` 查看、修改和软删除，`GET/POST /{id}/sessions` 查询和新建平台 Session，`POST /{id}/sessions/{session_id}/select` 切换当前 Session。旧 `/api/v1/chat/sessions` 路径保持兼容，映射到迁移后的教学 Agent。新 Session 不继承旧对话或 CLI 上下文；Docker 环境仍不支持跨容器恢复。同一 Agent 同时只允许一轮前台 Chat，切换 Session 不改变已开始 Run 的归属；有活跃 Chat、排队/运行/等待清理的 Task 或未撤销的 MCP 凭据时删除返回 `409`。
+
+Chat 与 Task 运行前，服务端按 Agent 当前配置解析实际 CLI、模型和配置版本，将角色、工作方式与绑定 Skill 的工作说明写入本轮受控目录，并把相对路径索引交给 Runtime；Mock CLI 会读取这些文件用于验证，真实 CLI 只通过官方支持的 `--system-prompt` 接收角色与索引，不改写用户全局配置。Skill 正文不是权限或命令；编辑/删除不改变已启动 Run 的快照，但撤权会阻止下一次启动。Task 在确认时冻结角色、Skill 正文摘要、Connector 引用与模型意图，Worker 使用前重新校验权限；运行结束只清理平台本轮生成的资料，不删除用户工作区。
+
+SuperAgent 的讨论轮通过真实 MCP 协议使用 `list_agents`、`prepare_agent`、`prepare_task`、`list_tasks` 和 `get_task`。`prepare_agent` 只生成 `agent` 草案；员工确认后继续该草案，服务端才签发仅能调用 `create_agent(draft_id)` 的短期授权，在单事务内创建 Agent、首个 Session 和绑定，重复调用返回同一真实 `agent_id`。`agent` 与 `task` 草案各自有类型、有效期和授权绑定，不能混用；普通 Agent 不具有成员管理工具。HTTP 草案接口为 `/api/v1/chat/sessions/{session_id}/agent-drafts` 的 `GET`、`POST /{draft_id}/confirm|cancel|continue`。任务草案新增可选 `assignee_agent_id`：仅 SuperAgent 可跨角色分派，确认后不能再次替换执行者；Task 记录分派 Agent 与创建时快照。
+
+页面区分“已绑定”“本次已准备”“真实 CLI 使用未验证”；Agent 草案显示“已确认，尚未创建”，只有服务端返回真实 `created_agent_id` 后才展示入口。模型回复不用于证明 Agent 或 Task 已创建，Skill 正文不出现在页面摘要、日志或 MCP 结果中。
+
 ## 约定与限制
 
 - 业务接口统一返回 `code`、`message`、`data` 和 `request_id`；`request_id` 由服务端生成，同时写入 `X-Request-ID` 响应头和 JSON 结构化日志。客户端传入的同名请求头不会被信任。
 - 日志只输出到标准输出，包含 `timestamp`、`level`、`service`、`method`、`path`、`status_code`、`duration_ms` 和 `request_id`；Runtime 日志增加 `run_id`、`cli_id`、`error_category` 与 `resource_id`。不记录数据库密码、令牌、请求正文、原始 CLI 事件或异常堆栈。
 - 迁移与应用启动分离，不在应用启动时自动建表；就绪接口也不代表迁移已完成。
-- 工作台的资料上传、Agent 选择，以及管理页面中的用户、Agent、模型、用量仍为占位入口，标注“后续实现/尚未实现”。任务、工作成果与自动化已有真实数据与页面。
+- 工作台的资料上传，以及管理页面中的用户、用量仍为占位入口，标注“后续实现/尚未实现”。Agent 选择与 Agent 管理已接入真实实体；任务、工作成果、自动化、Skill、模型与外部连接已有真实数据与页面。
 - Runtime 仅在本机进程内管理运行句柄，重启后不恢复旧 CLI 进程；local 继承宿主机权限、不提供隔离，docker 容器也不是强隔离边界。
 - 用户目标默认通过标准输入传给 CLI，避免出现在进程列表和日志；ZCode 的 `--prompt` 必须携带用户文本，因此只有目标文字（绝不含 API Key）出现在其进程参数里。
 - 当前不引入 ClickHouse、Redis、消息队列、向量数据库或 Agent 编排框架，也不实现 HTTP 运行接口和模型 API 调用；这些留给后续课程。任务队列与后台调度仅在本进程内实现（第 08 节），Automation 扫描器同样只在本进程内运行（第 09 节）。

@@ -50,6 +50,98 @@ def emit(record: dict[str, object]) -> None:
     sys.stdout.flush()
 
 
+def _external_mcp_servers() -> list[tuple[str, dict[str, object], str | None]]:
+    """The external connectors of this run, read from the isolated config.
+
+    The internal `superagent` server is skipped: this scenario proves that the
+    external connector was injected and can actually be called.
+    """
+    import os
+
+    path = Path.cwd() / ".mcp.json"
+    if not path.is_file():
+        return []
+    try:
+        content = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    servers = content.get("mcpServers") if isinstance(content, dict) else None
+    if not isinstance(servers, dict):
+        return []
+    result: list[tuple[str, dict[str, object], str | None]] = []
+    for key, spec in servers.items():
+        if key == "superagent" or not isinstance(spec, dict):
+            continue
+        url = spec.get("url")
+        if not isinstance(url, str) or not url:
+            continue
+        headers = spec.get("headers") if isinstance(spec.get("headers"), dict) else {}
+        token: str | None = None
+        raw = headers.get("Authorization") if isinstance(headers, dict) else None
+        # The config references the token through ${ENV}; no secret is in it.
+        if isinstance(raw, str) and "${" in raw:
+            start = raw.find("${") + 2
+            end = raw.find("}", start)
+            if end > start:
+                token = os.environ.get(raw[start:end])
+        result.append((str(key), spec, token))
+    return result
+
+
+async def _call_external_tools() -> list[dict[str, object]]:
+    """Call the read-only tools of the injected connectors over the MCP protocol."""
+    import httpx2
+    from mcp.client.session import ClientSession
+    from mcp.client.streamable_http import streamable_http_client
+
+    observed: list[dict[str, object]] = []
+    for key, spec, token in _external_mcp_servers():
+        url = str(spec.get("url") or "")
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        try:
+            async with httpx2.AsyncClient(
+                headers=headers, timeout=httpx2.Timeout(5.0, read=20.0),
+                follow_redirects=False, trust_env=False,
+            ) as client:
+                async with streamable_http_client(url, http_client=client) as (read, write):
+                    async with ClientSession(read, write, read_timeout_seconds=20.0) as session:
+                        await session.initialize()
+                        found = await session.list_tools()
+                        names = {tool.name for tool in found.tools}
+                        if "search_documents" in names:
+                            result = await session.call_tool(
+                                "search_documents", {"keyword": "会员"}
+                            )
+                            observed.append(
+                                {
+                                    "connector": key,
+                                    "tool": "search_documents",
+                                    "content": result.structured_content,
+                                }
+                            )
+                        if "read_document" in names:
+                            result = await session.call_tool(
+                                "read_document",
+                                {"source_id": "course-sample/membership-validity.md"},
+                            )
+                            observed.append(
+                                {
+                                    "connector": key,
+                                    "tool": "read_document",
+                                    "content": result.structured_content,
+                                }
+                            )
+        except Exception as exc:  # noqa: BLE001 - a failed tool must be reported
+            observed.append(
+                {
+                    "connector": key,
+                    "tool": "call_failed",
+                    "error_category": type(exc).__name__,
+                }
+            )
+    return observed
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="superagent-mock-cli")
     parser.add_argument("--scenario", default="success")
@@ -88,6 +180,44 @@ def main() -> int:
         emit({"type": "output", "text": "测试运行已进入等待阶段"})
         # `stall` stays silent long enough for the Watchdog timeline in the lesson.
         time.sleep(300 if args.scenario == "stall" else 60)
+        return 0
+
+    if args.scenario == "mcp-read":
+        # A real MCP protocol call to the injected read-only connector. The
+        # result comes from the external server, not from a prepared answer.
+        import asyncio
+
+        emit({"type": "output", "text": "正在通过 MCP 协议读取外部资料"})
+        observed = asyncio.run(_call_external_tools())
+        if not observed:
+            emit(
+                {
+                    "type": "error",
+                    "error_category": "connector_not_injected",
+                    "message": "本轮没有可用的外部 MCP 连接",
+                }
+            )
+            return 1
+        for item in observed:
+            if item.get("tool") == "call_failed":
+                emit(
+                    {
+                        "type": "error",
+                        "error_category": "mcp_call_failed",
+                        "message": f"外部工具调用失败（{item.get('error_category')}）",
+                    }
+                )
+                continue
+            text = json.dumps(item.get("content"), ensure_ascii=False)
+            emit({"type": "output", "text": f"[{item['connector']}] {item['tool']}: {text}"})
+        emit(
+            {
+                "type": "result",
+                "text": f"已通过 MCP 协议读取 {len(observed)} 项外部资料（测试样例）",
+                "session_ref": session_ref,
+                "is_error": False,
+            }
+        )
         return 0
 
     emit({"type": "output", "text": "正在读取会员提醒规则"})

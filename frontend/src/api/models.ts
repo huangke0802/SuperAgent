@@ -15,6 +15,7 @@ export type CliEngine = {
 }
 
 export type Model = {
+  id?: string
   call_name: string
   call_id: string
   display_name: string

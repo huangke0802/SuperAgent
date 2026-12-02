@@ -136,6 +136,24 @@ class Settings(BaseSettings):
     mcp_allowed_hosts: str = "127.0.0.1,localhost,127.0.0.1:*,localhost:*"
     mcp_allowed_origins: str = "http://127.0.0.1:*,http://localhost:*"
 
+    # 13 External connectors. The credential secret is a dedicated deployment
+    # key: it is never the database password and never committed. Without it
+    # a personal token cannot be saved or used; there is no plaintext
+    # fallback. `connector_allow_localhost_http` only relaxes the scheme for
+    # the local teaching MCP server; it is not a global switch and it never
+    # opens the private-network boundary.
+    connector_encryption_secret: str = ""
+    connector_allow_localhost_http: bool = False
+    connector_allowed_hosts: str = ""
+    connector_connect_timeout_seconds: float = Field(default=5.0, gt=0, le=60)
+    connector_read_timeout_seconds: float = Field(default=20.0, gt=0, le=300)
+    connector_max_response_bytes: int = Field(default=1024 * 1024, ge=1024)
+    connector_max_discovery_tools: int = Field(default=100, ge=1, le=1000)
+    # Which connectors Chat and Task may use. Empty means "no connector is
+    # injected"; a connector never enters a run without being listed here.
+    connector_chat_allowed: str = ""
+    connector_task_allowed: str = ""
+
     def database_url(self) -> str:
         user = quote_plus(self.db_user)
         password = quote_plus(self.db_password)

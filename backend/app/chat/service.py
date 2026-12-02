@@ -15,10 +15,11 @@ from datetime import datetime, timezone
 from typing import Any
 
 from ..auth.context import identity_for
+from ..connectors.injection import allowed_connector_ids, build_injection
 from ..core.config import Settings, settings
 from ..db import session as db_session
 from ..db.models import utc_now
-from ..mcp.cli import RunCliConfig, mcp_env, prepare_cli_config
+from ..mcp.cli import RunCliConfig, mcp_env
 from ..mcp.config import (
     CONFIRM_TOOLS,
     DISCUSSION_TOOLS,
@@ -56,6 +57,7 @@ from .storage import (
     load_messages,
     mark_running,
     mark_submitted,
+    save_connector_scope,
     message_payload,
     recover_interrupted,
     rename_session,
@@ -126,6 +128,8 @@ class ActiveTurn:
         self.mcp_draft_id: str | None = None
         self.mcp_context: str | None = None
         self.mcp_config: RunCliConfig | None = None
+        # The external connectors granted to this run: ids, versions and tools.
+        self.connector_scope: tuple[dict[str, Any], ...] = ()
 
 
 class _Collector:
@@ -364,6 +368,10 @@ class ChatService:
         with db_session.SessionLocal() as db, db.begin():
             mark_submitted(db, run_id, submitted_at)
 
+    def _save_connector_scope(self, run_id: str, scope: list[dict[str, Any]]) -> None:
+        with db_session.SessionLocal() as db, db.begin():
+            save_connector_scope(db, run_id, scope)
+
     def _attach(self, run_id: str, handle: RunHandle) -> None:
         with db_session.SessionLocal() as db, db.begin():
             attach_runtime(db, run_id, handle.run_id, handle.resource_id)
@@ -564,11 +572,22 @@ class ChatService:
             turn.mcp_token = token
             turn.mcp_grant = grant
             turn.mcp_tools = DISCUSSION_TOOLS
-        config = await asyncio.to_thread(
-            prepare_cli_config, record.workspace, self.mcp_cfg.public_url
+        # The external connectors of lesson 13 join the internal MCP server in
+        # the same configuration file; the internal namespace is never replaced.
+        injection = await asyncio.to_thread(
+            build_injection,
+            record.workspace,
+            identity_id,
+            identity_id,
+            allowed_connector_ids(settings, "chat"),
+            public_url=self.mcp_cfg.public_url,
+            settings=settings,
         )
-        turn.mcp_config = config
-        return mcp_env(turn.mcp_token, self.mcp_cfg.public_url, turn.mcp_tools)
+        turn.mcp_config = injection.config
+        turn.connector_scope = injection.scope
+        env = mcp_env(turn.mcp_token, self.mcp_cfg.public_url, turn.mcp_tools)
+        env.update(injection.env)
+        return env
 
     async def _execute(self, turn: ActiveTurn) -> None:
         record = turn.record
@@ -616,6 +635,14 @@ class ChatService:
                     turn, None, _failed(turn.run_id, "submit_failed")
                 )
                 return
+            if turn.connector_scope:
+                # The granted scope is a fact of this run, not a promise for
+                # the next one.
+                await self._retry(
+                    turn.run_id,
+                    "connector_scope",
+                    lambda: self._save_connector_scope(turn.run_id, list(turn.connector_scope)),
+                )
             materials = list(request.context_materials)
             if turn.mcp_context:
                 materials.append(turn.mcp_context)

@@ -4,6 +4,7 @@ import { PASSWORD_CHANGE_REQUIRED_EVENT, UNAUTHORIZED_EVENT } from './api/chat.t
 import { rememberOrganization } from './auth-storage.ts'
 import { AutomationsView } from './components/AutomationsView'
 import { ChatWorkspace } from './components/ChatWorkspace'
+import { ConnectorsView } from './components/ConnectorsView'
 import { DeliverablesView } from './components/DeliverablesView'
 import { LoginView } from './components/LoginView'
 import { ModelsView } from './components/ModelsView'
@@ -34,6 +35,7 @@ const ADMIN_SECTIONS = [
   { key: 'agents', label: 'Agent 管理' },
   { key: 'models', label: '模型配置' },
   { key: 'skills', label: 'Skill 管理' },
+  { key: 'connectors', label: '外部连接' },
   { key: 'usage', label: '用量' },
 ] as const
 
@@ -45,6 +47,7 @@ const ADMIN_PLACEHOLDERS: Record<AdminKey, string> = {
   agents: 'Agent 配置尚未实现，不展示虚构的 Agent 账号。',
   models: '模型配置尚未实现，不展示示例密钥或模型状态。',
   skills: 'Skill 管理，运行时加载将在后续课程实现。',
+  connectors: '配置外部 MCP 服务、个人授权与工具范围。',
   usage: '用量统计尚未实现；未知用量不会按零展示。',
 }
 
@@ -76,7 +79,9 @@ function AdminView() {
               ? '分别管理本机 CLI 引擎、模型服务和 CLI 绑定。'
               : section === 'skills'
                 ? 'Skill 管理，运行时加载将在后续课程实现。'
-                : '管理入口 · 尚未实现'}
+                : section === 'connectors'
+                  ? '配置 Streamable HTTP MCP、个人授权与工具发现。'
+                  : '管理入口 · 尚未实现'}
           </p>
         </div>
         <div className="admin__body">
@@ -84,6 +89,8 @@ function AdminView() {
             <ModelsView />
           ) : section === 'skills' ? (
             <SkillsView />
+          ) : section === 'connectors' ? (
+            <ConnectorsView />
           ) : section === 'overview' ? (
             <div className="placeholder-grid">
               {ADMIN_SECTIONS.filter((item) => item.key !== 'overview').map((item) => (

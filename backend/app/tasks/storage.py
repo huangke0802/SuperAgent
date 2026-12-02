@@ -275,7 +275,13 @@ def claim_task(
             model=model,
             environment=environment,
             workspace_ref=workspace_ref.format(task_id=task_id),
-            config_snapshot={**snapshot, "input_template_id": task.input_template_id},
+            config_snapshot={
+                **snapshot,
+                "input_template_id": task.input_template_id,
+                # The granted connector scope is filled in when the run is
+                # prepared; it is not known at claim time.
+                "connectors": [],
+            },
             status="running",
             created_at=now,
         )
@@ -293,6 +299,22 @@ def attach_runtime_run(db, run_id: str, runtime_run_id: str, resource_ref: str |
     run.runtime_run_id = runtime_run_id
     if resource_ref:
         run.resource_ref = resource_ref
+
+
+def save_connector_scope(
+    db, run_id: str, scope: list[dict[str, Any]]  # noqa: ANN001
+) -> None:
+    """Record the external connectors this run was granted.
+
+    Only identifiers, versions and the tool scope are stored. No credential
+    ever reaches this column.
+    """
+    run = db.get(TaskRun, run_id)
+    if run is None:
+        return
+    snapshot = dict(run.config_snapshot or {})
+    snapshot["connectors"] = scope
+    run.config_snapshot = snapshot
 
 
 # ----- events -----------------------------------------------------------

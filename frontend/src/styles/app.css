@@ -1683,7 +1683,7 @@
   font: var(--font-caption);
 }
 
-.composer__model-id {
+.composer__model-name {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2070,4 +2070,85 @@
   .skills__table-wrap {
     max-height: 360px;
   }
+}
+
+/* 11 External connectors: list, form and detail. */
+.connector-form,
+.connector-detail {
+  margin-top: var(--sp-4);
+  display: grid;
+  gap: var(--sp-3);
+}
+
+.connector-detail .tasks__head {
+  align-items: flex-start;
+}
+
+.connector-detail h2,
+.connector-form h2,
+.connector-tools h3,
+.connector-test-result h3 {
+  margin: 0;
+  color: var(--text-title);
+  font: var(--font-subtitle);
+}
+
+.connector-detail .demo-muted {
+  margin: var(--sp-1) 0 0;
+}
+
+.connector-meta {
+  margin: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: var(--sp-3) var(--sp-4);
+}
+
+.connector-meta div {
+  min-width: 0;
+  display: grid;
+  gap: var(--sp-1);
+}
+
+.connector-meta dt {
+  color: var(--text-aux);
+  font: var(--font-micro);
+}
+
+.connector-meta dd {
+  margin: 0;
+  color: var(--text-body);
+  font: var(--font-caption);
+  overflow-wrap: anywhere;
+}
+
+.connector-test-result,
+.connector-tools,
+.connector-actions {
+  display: grid;
+  gap: var(--sp-2);
+  padding-top: var(--sp-3);
+  border-top: 1px solid var(--border-normal);
+}
+
+.connector-tools ul {
+  margin: 0;
+  padding-left: var(--sp-4);
+  display: grid;
+  gap: var(--sp-1);
+  color: var(--text-body);
+  font: var(--font-caption);
+}
+
+.connector-tools li span {
+  color: var(--text-aux);
+}
+
+.connector-form textarea.cv-input {
+  resize: vertical;
+  font: var(--font-caption);
+}
+
+.connector-detail .cv-dialog__overlay .cv-dialog {
+  padding: var(--sp-4);
 }

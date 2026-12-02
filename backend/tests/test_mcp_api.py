@@ -76,7 +76,7 @@ def test_migration_0011_creates_all_tables(chat_database) -> None:
     }.issubset(columns)
     with chat_database.connect() as connection:
         version = connection.execute(text("SELECT version_num FROM alembic_version")).scalar()
-    assert version == "0011"
+    assert version == "0012"
 
 
 def test_real_client_handshake_list_and_unknown_tool(mcp_env) -> None:

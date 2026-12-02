@@ -12,7 +12,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -20,8 +20,15 @@ from typing import Any
 from ..auth.context import current_identity
 from ..chat.storage import safe_category, safe_message
 from ..chat.usage import aggregate_usage
+from ..connectors.injection import (
+    ConnectorInjection,
+    allowed_connector_ids,
+    build_injection,
+)
+from ..core.config import settings
 from ..db import session as db_session
 from ..db.models import utc_now
+from ..mcp.cli import RunCliConfig
 from ..models.runtime_env import resolve_runtime_selection
 from ..runtime.contracts import EventType, RunEvent, RunRequest, RunResult, Usage
 from ..runtime.errors import CapabilityUnsupported, PluginUnavailable, RuntimeValidationError
@@ -36,6 +43,7 @@ from .storage import (
     attach_runtime_run,
     claim_task,
     finish_run,
+    save_connector_scope,
     save_events,
 )
 from .templates import TemplateError, copy_template, template_dir
@@ -94,6 +102,10 @@ class _Active:
     template_id: str | None
     workspace: Path
     handle: RunHandle | None = None
+    # The external connectors granted to this run: ids, versions and tools.
+    connector_scope: tuple[dict[str, Any], ...] = ()
+    # The run's `.mcp.json`; it is removed when the run reaches its end.
+    mcp_config: RunCliConfig | None = None
     # A stop that arrived before the handle existed; honoured the moment it does.
     cancel_pending: bool = False
     stop_sent: bool = False
@@ -240,6 +252,36 @@ class Worker:
             "allowed_env_keys": list(self.cfg.allowed_env_keys),
         }
 
+    def _save_connector_scope(self, run_id: str, scope: list[dict[str, Any]]) -> None:
+        with db_session.SessionLocal() as db, db.begin():
+            save_connector_scope(db, run_id, scope)
+
+    def _prepare_connectors(
+        self, active: _Active, identity_id: str | None
+    ) -> ConnectorInjection | None:
+        """Resolve the external connectors this run may use.
+
+        The server's allow-list decides which connectors are considered; each
+        one is then checked again for its enabled state, its credential and its
+        tool list. A connector that fails one check is not injected.
+        """
+        allowed = allowed_connector_ids(settings, "task")
+        if not allowed or not identity_id:
+            return None
+        injection = build_injection(
+            active.workspace,
+            identity_id,
+            identity_id,
+            allowed,
+            public_url=settings.mcp_public_url,
+            settings=settings,
+        )
+        if not injection.scope:
+            # Nothing was granted: the run keeps the server-side configuration.
+            injection.config.cleanup()
+            return None
+        return injection
+
     def _stop_reason(self, task_id: str) -> str | None:
         with db_session.SessionLocal() as db:
             from ..db.models import Task
@@ -385,6 +427,21 @@ class Worker:
         finally:
             if context_token is not None:
                 current_identity.reset(context_token)
+        # The external connectors of lesson 13 are resolved now, not at claim
+        # time: a connection that was disabled or revoked in the meantime must
+        # not enter this run.
+        injection = await asyncio.to_thread(
+            self._prepare_connectors, active, identity_id
+        )
+        if injection is not None:
+            active.mcp_config = injection.config
+            active.connector_scope = injection.scope
+            request = replace(request, extra_env={**request.extra_env, **injection.env})
+            # The granted scope belongs to this run only.
+            await self._write(
+                "connector_scope",
+                lambda: self._save_connector_scope(active.run_id, list(injection.scope)),
+            )
         handle = await self._submit(active, request)
         if handle is None:
             return
@@ -678,6 +735,7 @@ class Worker:
             # The service is shutting down: the rows are left as they are and the
             # next start reports the run as interrupted.
             self._release(active)
+            self._cleanup_config(active)
             return
         ok = await self._write("final", lambda: self._finish_row(active, finish))
         if not ok:
@@ -699,6 +757,30 @@ class Worker:
                 )
             )
         self._release(active)
+        self._cleanup_config(active)
+
+    def _cleanup_config(self, active: _Active) -> None:
+        """Remove the run's MCP configuration file.
+
+        The file lives inside the run workspace. A failure to remove it must
+        not change the run result, so it is reported and not raised.
+        """
+        config = active.mcp_config
+        if config is None:
+            return
+        active.mcp_config = None
+        try:
+            config.cleanup()
+        except Exception as exc:  # noqa: BLE001 - clean-up never changes the result
+            logger.warning(
+                "task mcp config clean-up failed",
+                extra={
+                    "task_id": active.task_id,
+                    "run_id": active.run_id,
+                    "event_type": "task_mcp_config_cleanup_failed",
+                    "error_type": type(exc).__name__,
+                },
+            )
 
     def _finish_row(self, active: _Active, finish: RunFinish) -> str | None:
         with db_session.SessionLocal() as db, db.begin():

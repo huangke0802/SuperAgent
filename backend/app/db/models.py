@@ -200,6 +200,12 @@ class Task(Base):
     parent_task_id: Mapped[str | None] = mapped_column(
         String(32), ForeignKey("tasks.id", name="fk_tasks_parent"), nullable=True
     )
+    # The execution employee frozen at confirmation time. NULL keeps the
+    # original platform-default execution path.
+    assignee_agent_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # Safe summary of the frozen role/skill/connector/model inputs. The full
+    # skill text lives in the task draft snapshot, not in ordinary API output.
+    agent_snapshot: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     # queued | running | succeeded | failed | cancelled | interrupted
     status: Mapped[str] = mapped_column(String(16), nullable=False)
     # A stop was asked for. The Task stays `running` until the exit is confirmed.
@@ -641,6 +647,10 @@ class TaskDraftRecord(Base):
     goal: Mapped[str] = mapped_column(_LONG_TEXT, nullable=False)
     acceptance_criteria: Mapped[list[Any]] = mapped_column(JSON, nullable=False)
     input_template_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # Optional execution agent frozen when the SuperAgent proposes the task.
+    assignee_agent_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # Safe role/skill/connector summary plus controlled skill text. Never logged.
+    agent_snapshot: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     # pending | confirmed | consumed | cancelled | expired
     status: Mapped[str] = mapped_column(String(16), nullable=False)
     task_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
@@ -670,6 +680,9 @@ class McpRunGrant(Base):
     chat_run_id: Mapped[str] = mapped_column(String(32), nullable=False)
     allowed_tools: Mapped[list[str]] = mapped_column(JSON, nullable=False)
     draft_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # task | agent. The type is fixed by the server-side continuation, never by
+    # a tool argument; it decides which single confirm tool may be used.
+    draft_type: Mapped[str] = mapped_column(String(16), nullable=False, default="task")
     created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
     expires_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
     revoked_at: Mapped[datetime | None] = mapped_column(_TIMESTAMP, nullable=True)
@@ -710,6 +723,116 @@ class McpAuditLog(Base):
     draft_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     task_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     result_category: Mapped[str] = mapped_column(String(32), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+
+
+class Connector(Base):
+    """An external MCP server definition. No credential is stored in this table.
+
+    The service address, the enabled state and the tool allow-list are shared
+    by the whole tenant; each employee's own token lives in
+    `connector_credentials`. `config_revision` increases on every change of the
+    shared configuration so that a stale test result can be recognised.
+    """
+
+    __tablename__ = "connectors"
+    __table_args__ = (
+        Index("ix_connectors_identity_created", "identity_id", "created_at", "id"),
+        UniqueConstraint("identity_id", "name", name="uq_connectors_identity_name"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    identity_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    description: Mapped[str] = mapped_column(String(1000), nullable=False, default="")
+    # Only `streamable_http` is implemented in this course.
+    protocol: Mapped[str] = mapped_column(String(32), nullable=False)
+    endpoint: Mapped[str] = mapped_column(String(1000), nullable=False)
+    # none | personal_token
+    auth_method: Mapped[str] = mapped_column(String(32), nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # Tool names this connector may ever expose. Empty means "not chosen yet".
+    allowed_tools: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    # Monotonic. Bumped by every change of the shared configuration.
+    config_revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    created_by: Mapped[str] = mapped_column(String(64), nullable=False)
+    updated_by: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+    deleted_at: Mapped[datetime | None] = mapped_column(_TIMESTAMP, nullable=True)
+
+
+class ConnectorCredential(Base):
+    """One employee's credential for one connector. Only ciphertext is stored.
+
+    The row is unique per (connector, owner). `credential_version` increases on
+    every replacement and never repeats, so a revoked version can never be
+    reused. Revocation deletes the ciphertext; the version counter stays.
+    """
+
+    __tablename__ = "connector_credentials"
+    __table_args__ = (
+        UniqueConstraint(
+            "connector_id", "owner", name="uq_connector_credentials_connector_owner"
+        ),
+        Index("ix_connector_credentials_owner", "identity_id", "owner"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    connector_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("connectors.id", name="fk_connector_credentials_connector"), nullable=False
+    )
+    # The owner is a tenant identity, never a value taken from the request body.
+    owner: Mapped[str] = mapped_column(String(64), nullable=False)
+    identity_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    # Fernet ciphertext. Never returned by any endpoint.
+    token_cipher: Mapped[str] = mapped_column(_LONG_TEXT, nullable=False)
+    # A masked hint for the page, never a reversible part of the token.
+    account_hint: Mapped[str | None] = mapped_column(String(191), nullable=True)
+    credential_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+    revoked_at: Mapped[datetime | None] = mapped_column(_TIMESTAMP, nullable=True)
+
+
+class ConnectorTest(Base):
+    """The outcome of one connection test for one (actor, revision) pair.
+
+    Only a safe tool summary is stored: names, descriptions and input schemas.
+    No token, no tool arguments and no tool output ever reaches this table.
+    """
+
+    __tablename__ = "connector_tests"
+    __table_args__ = (
+        Index("ix_connector_tests_connector_actor", "connector_id", "actor", "created_at"),
+        Index("ix_connector_tests_identity_created", "identity_id", "created_at", "id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    connector_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("connectors.id", name="fk_connector_tests_connector"), nullable=False
+    )
+    identity_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    # The identity that ran the test. Results are never shared between people.
+    actor: Mapped[str] = mapped_column(String(64), nullable=False)
+    # The configuration version and the credential version this test was made against.
+    config_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    credential_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    # untested | available | authorization_required | unreachable | protocol_error
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    # A safe, code-like category. Never the third party's response body.
+    error_category: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    error_message: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # Names, descriptions and input schemas of the discovered tools.
+    discovered_tools: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False, default=list)
+    # How many of the allowed tools are actually callable.
+    usable_tool_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # SDK, protocol and server versions. Useful to explain a protocol mismatch.
+    sdk_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    protocol_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    server_name: Mapped[str | None] = mapped_column(String(191), nullable=True)
+    server_version: Mapped[str | None] = mapped_column(String(191), nullable=True)
+    checked_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
     created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
 
 

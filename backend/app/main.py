@@ -12,7 +12,17 @@ from fastapi.exceptions import RequestValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from .api.routes import auth, automations, chat, drafts, health, models, skills, tasks
+from .api.routes import (
+    auth,
+    automations,
+    chat,
+    connectors,
+    drafts,
+    health,
+    models,
+    skills,
+    tasks,
+)
 from .automation.config import automation_config_from
 from .automation.errors import AutomationError
 from .automation.service import AutomationService
@@ -21,6 +31,7 @@ from .auth.security import CSRF_HEADER, CSRF_HEADER_VALUE, SESSION_COOKIE_NAME
 from .auth.service import bootstrap_legacy_identity
 from .chat.errors import ChatError
 from .chat.service import ChatService, chat_config_from
+from .connectors.errors import ConnectorError
 from .core.config import settings
 from .core.logging import configure_logging
 from .core.responses import failure, request_id_for
@@ -145,6 +156,8 @@ def create_app(*, chat_enabled: bool = True) -> FastAPI:
     # Model configuration only needs the database and the identity context.
     app.include_router(models.router, prefix="/api/v1")
     app.include_router(skills.router, prefix="/api/v1")
+    # Connectors only need the database and the identity context.
+    app.include_router(connectors.router, prefix="/api/v1")
     app.router.lifespan_context = application_lifespan(chat_enabled=chat_enabled)
     if chat_enabled:
         app.include_router(chat.router, prefix="/api/v1")
@@ -180,6 +193,10 @@ def create_app(*, chat_enabled: bool = True) -> FastAPI:
 
     @app.exception_handler(ModelError)
     async def model_error_handler(request: Request, exc: ModelError) -> Any:
+        return failure(request, exc.status_code, exc.code, exc.message, exc.data)
+
+    @app.exception_handler(ConnectorError)
+    async def connector_error_handler(request: Request, exc: ConnectorError) -> Any:
         return failure(request, exc.status_code, exc.code, exc.message, exc.data)
 
     @app.middleware("http")

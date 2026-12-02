@@ -83,6 +83,17 @@ services:
       MCP_PUBLIC_URL: ${MCP_PUBLIC_URL:-http://127.0.0.1:8000/mcp/}
       MCP_ALLOWED_HOSTS: ${MCP_ALLOWED_HOSTS:-127.0.0.1,localhost,127.0.0.1:*,localhost:*}
       MCP_ALLOWED_ORIGINS: ${MCP_ALLOWED_ORIGINS:-http://127.0.0.1:*,http://localhost:*}
+    # 13 External connectors. The encryption secret comes from the deployment
+    # environment only; it is never committed. Loopback HTTP is off by default.
+      CONNECTOR_ENCRYPTION_SECRET: ${CONNECTOR_ENCRYPTION_SECRET:-}
+      CONNECTOR_ALLOW_LOCALHOST_HTTP: ${CONNECTOR_ALLOW_LOCALHOST_HTTP:-false}
+      CONNECTOR_ALLOWED_HOSTS: ${CONNECTOR_ALLOWED_HOSTS:-}
+      CONNECTOR_CONNECT_TIMEOUT_SECONDS: ${CONNECTOR_CONNECT_TIMEOUT_SECONDS:-5}
+      CONNECTOR_READ_TIMEOUT_SECONDS: ${CONNECTOR_READ_TIMEOUT_SECONDS:-20}
+      CONNECTOR_MAX_RESPONSE_BYTES: ${CONNECTOR_MAX_RESPONSE_BYTES:-1048576}
+      CONNECTOR_MAX_DISCOVERY_TOOLS: ${CONNECTOR_MAX_DISCOVERY_TOOLS:-100}
+      CONNECTOR_CHAT_ALLOWED: ${CONNECTOR_CHAT_ALLOWED:-}
+      CONNECTOR_TASK_ALLOWED: ${CONNECTOR_TASK_ALLOWED:-}
     volumes:
       # Keeps CLI session files when the backend container is recreated, so
       # existing chats can continue. Only used while RUNTIME_WORKSPACE_ROOT

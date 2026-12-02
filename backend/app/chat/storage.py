@@ -444,6 +444,22 @@ def mark_submitted(db, run_id: str, submitted_at: datetime) -> None:  # noqa: AN
     run.submitted_at = submitted_at
 
 
+def save_connector_scope(
+    db, run_id: str, scope: list[dict[str, Any]]  # noqa: ANN001
+) -> None:
+    """Record the external connectors this run was granted.
+
+    Only identifiers, versions and the tool scope are stored. No credential
+    and no endpoint secret ever reaches this column.
+    """
+    run = db.get(ChatRun, run_id)
+    if run is None:
+        return
+    snapshot = dict(run.config_snapshot or {})
+    snapshot["connectors"] = scope
+    run.config_snapshot = snapshot
+
+
 def attach_runtime(
     db, run_id: str, runtime_run_id: str, resource_ref: str | None  # noqa: ANN001
 ) -> None:

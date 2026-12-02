@@ -141,6 +141,21 @@ function selectionRef(selection: Selection): string {
   return first ? modelRef(first) : ''
 }
 
+function modelLabel(model: Model): string {
+  return model.display_name || model.call_name || model.call_id
+}
+
+function selectedModel(selection: Selection): Model | null {
+  const ref = selectionRef(selection)
+  if (!ref) return null
+  return (
+    selection.models.find((model) => model.id === ref) ??
+    selection.models.find((model) => model.call_id === ref) ??
+    selection.models.find((model) => model.call_name === ref) ??
+    null
+  )
+}
+
 function sessionLabel(session: ChatSession): string {
   if (session.status !== 'idle') return SESSION_LABEL[session.status]
   return formatTime(session.updated_at) || '新对话'
@@ -900,6 +915,9 @@ export function ChatWorkspace({
   const activeSelection =
     selections.find((item) => selectionKey(item) === activeSelectionKey) ?? selections[0] ?? null
   const currentRef = activeSelection ? selectionRef(activeSelection) : ''
+  const currentModel = activeSelection ? selectedModel(activeSelection) : null
+  const currentLabel = currentModel ? modelLabel(currentModel) : currentRef
+  const selectedRef = currentModel ? modelRef(currentModel) : currentRef
   const query = modelSearch.trim().toLowerCase()
   const visibleGroups = selections
     .map((selection) => ({
@@ -1303,7 +1321,7 @@ export function ChatWorkspace({
                     }}
                   >
                     <span className="composer__model-icon" aria-hidden="true">◇</span>
-                    <span className="cv-mono composer__model-id">{currentRef}</span>
+                    <span className="composer__model-name">{currentLabel}</span>
                     <span aria-hidden="true">▾</span>
                   </button>
                   {modelMenuOpen && (
@@ -1339,7 +1357,7 @@ export function ChatWorkspace({
                                 const ref = modelRef(model)
                                 const selected =
                                   selectionKey(selection) === selectionKey(activeSelection) &&
-                                  ref === currentRef
+                                  ref === selectedRef
                                 return (
                                   <button
                                     key={ref || model.call_name}
