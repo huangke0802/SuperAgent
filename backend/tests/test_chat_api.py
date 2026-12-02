@@ -3,7 +3,14 @@ from __future__ import annotations
 from sqlalchemy import select, text, update
 
 from app.db.models import ChatRun, ChatSession, ChatUsage
-from tests.chat_helpers import CHAT_PREFIX, new_session, read_all, send, session_row
+from tests.chat_helpers import (
+    CHAT_PREFIX,
+    current_alembic_head,
+    new_session,
+    read_all,
+    send,
+    session_row,
+)
 
 
 def test_migration_creates_chat_tables_on_empty_database(chat_database) -> None:
@@ -67,7 +74,7 @@ def test_migration_creates_chat_tables_on_empty_database(chat_database) -> None:
                 "AND COLUMN_NAME = 'deleted_at'"
             )
         ).one()
-    assert version == "0012"
+    assert version == current_alembic_head()
     # The write-ahead marker: absent for every run that was never handed over.
     assert tuple(column) == ("YES", 6)
     assert tuple(request_column) == ("YES",)

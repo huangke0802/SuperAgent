@@ -13,9 +13,14 @@ import {
   type Connector,
   type ConnectorPayload,
   type TestResult,
+  type ToolSchema,
 } from '../api/connectors'
 
-type Panel = 'none' | 'create' | 'edit' | 'detail'
+type Panel = 'none' | 'create' | 'edit'
+type Props = {
+  mode?: 'resource' | 'admin'
+  isAdmin?: boolean
+}
 
 const EMPTY_FORM: ConnectorPayload = {
   name: '',
@@ -25,14 +30,22 @@ const EMPTY_FORM: ConnectorPayload = {
   allowed_tools: [],
 }
 
-// The interface follows lesson 13: streamable_http with personal tokens.
-// OAuth, Figma and Feishu adapters are deliberately not offered here.
 const AUTH_OPTIONS = [
-  { value: 'none', label: '无需令牌（none）' },
-  { value: 'personal_token', label: '个人令牌（personal_token）' },
+  { value: 'none', label: '无需令牌' },
+  { value: 'personal_token', label: '员工各自的 Token' },
+  { value: 'shared_token', label: '公司统一 Token（需服务端配置）' },
 ] as const
 
-const STATUS_LABEL: Record<Connector['test_status'], string> = {
+const STATUS_LABEL: Record<string, string> = {
+  disabled: '已停用',
+  notSetUp: '未配置',
+  noToken: 'Token 未设置',
+  ready: '可用',
+  connected: '已连接',
+  error: '错误',
+}
+
+const TEST_LABEL: Record<Connector['test_status'], string> = {
   disabled: '已停用',
   untested: '尚未测试',
   stale: '配置已变更，结果过期',
@@ -42,9 +55,10 @@ const STATUS_LABEL: Record<Connector['test_status'], string> = {
   protocol_error: '协议错误',
 }
 
-function statusTone(status: Connector['test_status']): string {
-  if (status === 'available') return 'cv-status--success'
-  if (status === 'disabled' || status === 'untested') return 'cv-status--info'
+function statusTone(status: string): string {
+  if (status === 'connected' || status === 'ready') return 'cv-status--success'
+  if (status === 'disabled' || status === 'notSetUp' || status === 'untested') return 'cv-status--info'
+  if (status === 'error') return 'cv-status--danger'
   return 'cv-status--warning'
 }
 
@@ -62,13 +76,29 @@ function timeOf(value: string | null | undefined): string {
 }
 
 function parseTools(value: string): string[] {
-  return value
-    .split('\n')
-    .map((item) => item.trim())
-    .filter((item) => item.length > 0)
+  return value.split('\n').map((item) => item.trim()).filter((item) => item.length > 0)
 }
 
-export function ConnectorsView() {
+function canSeeTools(item: Connector): boolean {
+  if (!item.enabled) return false
+  if (item.system && !item.set_up) return false
+  if (item.needs_authorization && !item.authorized) return false
+  return true
+}
+
+function toolParams(tool: ToolSchema): { name: string; type?: string; required: boolean }[] {
+  const schema = tool.input_schema as
+    | { properties?: Record<string, { type?: string }>; required?: string[] }
+    | undefined
+  const required = Array.isArray(schema?.required) ? schema.required : []
+  return Object.entries(schema?.properties ?? {}).map(([name, value]) => ({
+    name,
+    type: value?.type,
+    required: required.includes(name),
+  }))
+}
+
+export function ConnectorsView({ mode = 'resource', isAdmin = true }: Props) {
   const [connectors, setConnectors] = useState<Connector[]>([])
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
@@ -87,8 +117,14 @@ export function ConnectorsView() {
   const [testResult, setTestResult] = useState<TestResult | null>(null)
   const [testing, setTesting] = useState(false)
   const [token, setToken] = useState('')
+  const [account, setAccount] = useState('')
   const [busy, setBusy] = useState(false)
   const [deleteTarget, setDeleteTarget] = useState<Connector | null>(null)
+
+  const [toolsFor, setToolsFor] = useState<Connector | null>(null)
+  const [toolsLoading, setToolsLoading] = useState(false)
+  const [toolsResult, setToolsResult] = useState<TestResult | null>(null)
+  const [toolsError, setToolsError] = useState<string | null>(null)
 
   const load = useCallback(async (signal?: AbortSignal) => {
     setLoading(true)
@@ -107,8 +143,7 @@ export function ConnectorsView() {
     setDetailLoading(true)
     setDetailError(null)
     try {
-      const detail = await fetchConnector(id)
-      setSelected(detail)
+      setSelected(await fetchConnector(id))
     } catch (error) {
       setDetailError(describeError(error))
     } finally {
@@ -139,7 +174,7 @@ export function ConnectorsView() {
       name: item.name,
       description: item.description,
       endpoint: item.endpoint,
-      auth_method: item.auth_method,
+      auth_method: item.auth_method === 'shared_token' ? 'personal_token' : item.auth_method === 'oauth' ? 'none' : item.auth_method,
       allowed_tools: item.allowed_tools,
     })
     setFormTools(item.allowed_tools.join('\n'))
@@ -152,10 +187,11 @@ export function ConnectorsView() {
 
   const openDetail = useCallback(
     async (item: Connector) => {
-      setPanel('detail')
+      setPanel('none')
       setFormError(null)
       setNotice(null)
       setToken('')
+      setAccount(item.needs_account ? item.account ?? '' : '')
       setTestResult(null)
       setSelected(item)
       await refreshSelected(item.connector_id)
@@ -227,7 +263,7 @@ export function ConnectorsView() {
       setBusy(true)
       setNotice(null)
       try {
-        const result = await saveCredential(item.connector_id, token)
+        const result = await saveCredential(item.connector_id, token, account)
         setToken('')
         setNotice(`${result.message} · 凭据版本 ${result.credential_version}`)
         await load()
@@ -238,7 +274,7 @@ export function ConnectorsView() {
         setBusy(false)
       }
     },
-    [load, refreshSelected, token],
+    [account, load, refreshSelected, token],
   )
 
   const revoke = useCallback(
@@ -278,6 +314,20 @@ export function ConnectorsView() {
     [load],
   )
 
+  const openTools = useCallback(async (item: Connector) => {
+    setToolsFor(item)
+    setToolsLoading(true)
+    setToolsError(null)
+    setToolsResult(null)
+    try {
+      setToolsResult(await testConnector(item.connector_id))
+    } catch (error) {
+      setToolsError(describeError(error))
+    } finally {
+      setToolsLoading(false)
+    }
+  }, [])
+
   const confirmDelete = useCallback(async () => {
     if (!deleteTarget) return
     setBusy(true)
@@ -298,22 +348,23 @@ export function ConnectorsView() {
   const usable = selected?.usable_tools ?? []
 
   return (
-    <section className="tasks" aria-label="外部连接">
+    <section className="tasks" aria-label="连接">
       <header className="tasks__head">
         <div>
-          <h1 className="tasks__title">外部连接</h1>
+          <h1 className="tasks__title">{mode === 'resource' ? '连接' : '外部连接'}</h1>
           <p className="tasks__sub">
-            配置 Streamable HTTP MCP 服务、保存个人令牌、发现工具后交给获准任务。
-            第三方 OAuth、飞书与 Figma 专用适配尚未实现。
+            公司与外部系统的连接。由管理员添加；需要以你本人身份使用的，由你自己授权。
           </p>
         </div>
         <div className="tasks__actions">
           <button className="cv-button cv-button--secondary cv-button--sm" type="button" onClick={() => void load()}>
             刷新
           </button>
-          <button className="cv-button cv-button--primary cv-button--sm" type="button" onClick={openCreate}>
-            新建连接
-          </button>
+          {isAdmin && (
+            <button className="cv-button cv-button--primary cv-button--sm" type="button" onClick={openCreate}>
+              + 添加连接
+            </button>
+          )}
         </div>
       </header>
 
@@ -325,52 +376,128 @@ export function ConnectorsView() {
         <p className="demo-muted">正在加载连接…</p>
       ) : connectors.length === 0 ? (
         <div className="admin__empty">
-          <p>还没有外部连接。</p>
-          <p className="demo-muted">新建连接后默认停用，需授权并明确启用才能进入运行。</p>
+          <p>还没有连接。</p>
+          <p className="demo-muted">管理员添加后，需要本人身份的连接由员工单独授权。</p>
         </div>
       ) : (
         <div className="cv-table-wrap cv-scrollbar-thin">
-          <table className="cv-table">
+          <table className="cv-table connector-table">
             <thead>
               <tr>
-                <th>名称</th>
-                <th>服务地址</th>
-                <th>认证</th>
+                <th>连接</th>
+                <th>用途</th>
                 <th>状态</th>
-                <th>工具</th>
+                <th>我的授权</th>
                 <th>操作</th>
               </tr>
             </thead>
             <tbody>
               {connectors.map((item) => (
                 <tr key={item.connector_id}>
-                  <td>{item.name}</td>
-                  <td className="cv-mono">{item.endpoint}</td>
-                  <td>{item.auth_method === 'none' ? '无需令牌' : '个人令牌'}</td>
                   <td>
-                    <span className={`cv-status ${statusTone(item.test_status)}`}>
-                      <span className="cv-status__dot" />
-                      {STATUS_LABEL[item.test_status]}
-                    </span>
+                    <div className="connector-name">
+                      {item.name}
+                      {item.system && <span className="connector-tag">内置</span>}
+                    </div>
+                    <div className="demo-muted">{item.description}</div>
+                    {isAdmin && item.endpoint && <code className="cv-mono">{item.endpoint}</code>}
                   </td>
-                  <td className="cv-mono">{item.available_tool_count}</td>
+                  <td>{item.usage}</td>
                   <td>
-                    <div className="tasks__row-actions">
+                    <span className={`cv-status ${statusTone(item.status)}`}>
+                      <span className="cv-status__dot" />
+                      {STATUS_LABEL[item.status] ?? item.status}
+                    </span>
+                    {item.system && (
+                      <div className="demo-muted cv-mono">已授权 {item.authorized_count}</div>
+                    )}
+                  </td>
+                  <td>
+                    {!item.needs_authorization ? (
+                      <span className="demo-muted">无需授权</span>
+                    ) : !item.set_up ? (
+                      <span className="demo-muted">等管理员配置后才能授权</span>
+                    ) : item.authorized ? (
+                      <div className="connector-mine">
+                        <span>{item.account ?? '已配置'}</span>
+                        <button
+                          className="cv-button cv-button--ghost cv-button--sm"
+                          type="button"
+                          onClick={() => void openDetail(item)}
+                        >
+                          更换 Token
+                        </button>
+                        <button
+                          className="cv-button cv-button--ghost cv-button--sm"
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void revoke(item)}
+                        >
+                          撤销
+                        </button>
+                      </div>
+                    ) : (
                       <button
-                        className="cv-button cv-button--ghost cv-button--sm"
+                        className="cv-button cv-button--secondary cv-button--sm"
                         type="button"
                         onClick={() => void openDetail(item)}
                       >
-                        详情
+                        填写 Token
                       </button>
-                      <button
-                        className="cv-button cv-button--ghost cv-button--sm"
-                        type="button"
-                        disabled={busy}
-                        onClick={() => void toggle(item)}
-                      >
-                        {item.enabled ? '停用' : '启用'}
-                      </button>
+                    )}
+                  </td>
+                  <td>
+                    <div className="tasks__row-actions">
+                      {canSeeTools(item) && (
+                        <button
+                          className="cv-button cv-button--ghost cv-button--sm"
+                          type="button"
+                          onClick={() => void openTools(item)}
+                        >
+                          能力
+                        </button>
+                      )}
+                      {item.system ? (
+                        <button
+                          className={`cv-switch ${item.enabled ? 'cv-switch--checked' : ''}`}
+                          type="button"
+                          role="switch"
+                          aria-checked={item.enabled}
+                          aria-label={`${item.enabled ? '停用' : '启用'}${item.name}`}
+                          disabled={busy}
+                          onClick={() => void toggle(item)}
+                        >
+                          <span className="cv-switch__thumb" />
+                        </button>
+                      ) : (
+                        <>
+                          <button
+                            className="cv-button cv-button--ghost cv-button--sm"
+                            type="button"
+                            onClick={() => void openDetail(item)}
+                          >
+                            详情
+                          </button>
+                          {isAdmin && (
+                            <>
+                              <button
+                                className="cv-button cv-button--ghost cv-button--sm"
+                                type="button"
+                                onClick={() => openEdit(item)}
+                              >
+                                编辑
+                              </button>
+                              <button
+                                className="cv-button cv-button--ghost cv-button--sm"
+                                type="button"
+                                onClick={() => setDeleteTarget(item)}
+                              >
+                                删除
+                              </button>
+                            </>
+                          )}
+                        </>
+                      )}
                     </div>
                   </td>
                 </tr>
@@ -382,50 +509,29 @@ export function ConnectorsView() {
 
       {(panel === 'create' || panel === 'edit') && (
         <form className="panel-card connector-form" onSubmit={(event) => void submit(event)}>
-          <h2>{editingId ? '编辑连接' : '新建连接'}</h2>
+          <h2>{editingId ? '编辑连接' : '添加连接'}</h2>
           <label className="cv-field">
             <span className="cv-field__label">名称</span>
-            <input
-              className="cv-input"
-              value={form.name}
-              maxLength={200}
-              onChange={(event) => setForm({ ...form, name: event.target.value })}
-              required
-            />
+            <input className="cv-input" value={form.name} maxLength={200} onChange={(event) => setForm({ ...form, name: event.target.value })} required />
           </label>
           <label className="cv-field">
             <span className="cv-field__label">描述</span>
-            <input
-              className="cv-input"
-              value={form.description}
-              maxLength={1000}
-              onChange={(event) => setForm({ ...form, description: event.target.value })}
-            />
+            <input className="cv-input" value={form.description} maxLength={1000} onChange={(event) => setForm({ ...form, description: event.target.value })} />
           </label>
           <label className="cv-field">
-            <span className="cv-field__label">服务地址（HTTPS；本地教学需显式放行）</span>
-            <input
-              className="cv-input cv-mono"
-              value={form.endpoint}
-              onChange={(event) => setForm({ ...form, endpoint: event.target.value })}
-              placeholder="https://mcp.example.com/mcp"
-              required
-            />
+            <span className="cv-field__label">命令或 URL（本课仅支持 HTTPS MCP 服务）</span>
+            <input className="cv-input cv-mono" value={form.endpoint} onChange={(event) => setForm({ ...form, endpoint: event.target.value })} placeholder="https://mcp.example.com/mcp" required />
           </label>
           <div className="cv-field">
-            <span className="cv-field__label">认证方式</span>
-            <div className="cv-segmented" role="group" aria-label="认证方式">
+            <span className="cv-field__label">授权方式</span>
+            <div className="cv-segmented" role="group" aria-label="授权方式">
               {AUTH_OPTIONS.map((option) => (
                 <button
                   key={option.value}
-                  className={`cv-segmented__item ${
-                    form.auth_method === option.value ? 'cv-segmented__item--active' : ''
-                  }`}
+                  className={`cv-segmented__item ${form.auth_method === option.value ? 'cv-segmented__item--active' : ''}`}
                   type="button"
                   aria-pressed={form.auth_method === option.value}
-                  onClick={() =>
-                    setForm({ ...form, auth_method: option.value })
-                  }
+                  onClick={() => setForm({ ...form, auth_method: option.value })}
                 >
                   {option.label}
                 </button>
@@ -433,53 +539,32 @@ export function ConnectorsView() {
             </div>
           </div>
           <label className="cv-field">
-            <span className="cv-field__label">允许的工具（每行一个；留空则发现后无可执行工具）</span>
-            <textarea
-              className="cv-input"
-              rows={4}
-              value={formTools}
-              onChange={(event) => setFormTools(event.target.value)}
-              placeholder={'search_documents\nread_document'}
-            />
+            <span className="cv-field__label">允许的工具（每行一个）</span>
+            <textarea className="cv-input" rows={4} value={formTools} onChange={(event) => setFormTools(event.target.value)} placeholder={'search_documents\nread_document'} />
           </label>
           {formError && <div className="cv-alert cv-alert--danger" role="alert">{formError}</div>}
           <div className="tasks__actions">
-            <button className="cv-button cv-button--secondary" type="button" onClick={closePanel}>
-              取消
-            </button>
-            <button className="cv-button cv-button--primary" type="submit" disabled={saving}>
-              {saving ? '保存中…' : '保存'}
-            </button>
+            <button className="cv-button cv-button--secondary" type="button" onClick={closePanel}>取消</button>
+            <button className="cv-button cv-button--primary" type="submit" disabled={saving}>{saving ? '保存中…' : '保存'}</button>
           </div>
         </form>
       )}
 
-      {panel === 'detail' && selected && (
+      {panel === 'none' && selected && (
         <div className="panel-card connector-detail">
           <div className="tasks__head">
             <div>
               <h2>{selected.name}</h2>
-              <p className="demo-muted cv-mono">{selected.endpoint}</p>
+              <p className="demo-muted cv-mono">{selected.endpoint || '未配置服务地址'}</p>
             </div>
             <div className="tasks__actions">
-              <button className="cv-button cv-button--ghost" type="button" onClick={closePanel}>
-                关闭
-              </button>
-              <button
-                className="cv-button cv-button--secondary"
-                type="button"
-                disabled={busy}
-                onClick={() => openEdit(selected)}
-              >
-                编辑
-              </button>
-              <button
-                className="cv-button cv-button--danger"
-                type="button"
-                onClick={() => setDeleteTarget(selected)}
-              >
-                删除
-              </button>
+              <button className="cv-button cv-button--ghost" type="button" onClick={closePanel}>关闭</button>
+              {!selected.system && isAdmin && (
+                <button className="cv-button cv-button--secondary" type="button" onClick={() => openEdit(selected)}>编辑</button>
+              )}
+              {!selected.system && isAdmin && (
+                <button className="cv-button cv-button--danger" type="button" onClick={() => setDeleteTarget(selected)}>删除</button>
+              )}
             </div>
           </div>
 
@@ -488,52 +573,68 @@ export function ConnectorsView() {
           ) : (
             <>
               <dl className="connector-meta">
-                <div>
-                  <dt>连接 ID</dt>
-                  <dd className="cv-mono">{selected.connector_id}</dd>
-                </div>
-                <div>
-                  <dt>配置版本</dt>
-                  <dd className="cv-mono">{selected.config_revision}</dd>
-                </div>
-                <div>
-                  <dt>授权状态</dt>
-                  <dd>{selected.authorized ? '当前身份已配置令牌' : '当前身份未配置令牌'}</dd>
-                </div>
-                <div>
-                  <dt>测试状态</dt>
-                  <dd>
-                    <span className={`cv-status ${statusTone(selected.test_status)}`}>
-                      <span className="cv-status__dot" />
-                      {STATUS_LABEL[selected.test_status]}
-                    </span>
-                  </dd>
-                </div>
-                <div>
-                  <dt>测试时间</dt>
-                  <dd className="cv-mono">{timeOf(selected.test_checked_at)}</dd>
-                </div>
+                <div><dt>连接 ID</dt><dd className="cv-mono">{selected.connector_id}</dd></div>
+                <div><dt>状态</dt><dd><span className={`cv-status ${statusTone(selected.status)}`}><span className="cv-status__dot" />{STATUS_LABEL[selected.status] ?? selected.status}</span></dd></div>
+                <div><dt>个人授权</dt><dd>{selected.authorized ? selected.account ?? '已配置' : '未配置'}</dd></div>
+                <div><dt>测试结果</dt><dd>{TEST_LABEL[selected.test_status]}</dd></div>
+                <div><dt>测试时间</dt><dd className="cv-mono">{timeOf(selected.test_checked_at)}</dd></div>
+                {selected.token_env && <div><dt>Token 环境变量</dt><dd className="cv-mono">{selected.token_env}</dd></div>}
               </dl>
 
-              {testResult && (
-                <div className="connector-test-result">
-                  <h3>本次测试</h3>
-                  <p className="demo-muted">
-                    协议 {testResult.protocol_version ?? '未知'} · SDK {testResult.sdk_version ?? '未知'} · 服务{' '}
-                    {testResult.server_name ?? '未知'} · 可用工具 {testResult.usable_tool_count}
-                  </p>
-                  {testResult.error_message && (
-                    <div className="cv-alert cv-alert--danger" role="alert">
-                      {testResult.error_message}
-                    </div>
+              {selected.system && (
+                <p className="demo-muted">
+                  这是由「管理 → 连接配置」生成的系统连接，只能启用或停用，不能在此修改或删除。
+                </p>
+              )}
+              {selected.auth_method === 'oauth' && (
+                <p className="demo-muted">
+                  本课未接入第三方 OAuth 跳转；可先使用个人令牌，配置指引在「管理 → 连接配置」。
+                </p>
+              )}
+
+              {selected.needs_authorization && (
+                <div className="connector-actions">
+                  {selected.needs_account && (
+                    <label className="cv-field">
+                      <span className="cv-field__label">账号或站点地址</span>
+                      <input className="cv-input" value={account} onChange={(event) => setAccount(event.target.value)} placeholder={selected.site ? '员工邮箱或用户名' : 'https://gitlab.example.com'} />
+                    </label>
                   )}
+                  <label className="cv-field">
+                    <span className="cv-field__label">个人令牌（保存后不回显）</span>
+                    <input className="cv-input cv-mono" type="password" value={token} onChange={(event) => setToken(event.target.value)} placeholder="粘贴个人令牌" />
+                  </label>
+                  <div className="tasks__actions">
+                    <button className="cv-button cv-button--primary" type="button" disabled={busy || !token.trim()} onClick={() => void authorize(selected)}>
+                      保存令牌
+                    </button>
+                    <button className="cv-button cv-button--secondary" type="button" disabled={busy || !selected.authorized} onClick={() => void revoke(selected)}>
+                      本地撤销
+                    </button>
+                  </div>
+                  <p className="demo-muted">本地撤销只删除平台保存的凭据，不保证第三方令牌立即失效。</p>
                 </div>
               )}
+
+              {selected.auth_method === 'none' && (
+                <p className="demo-muted">该连接无需个人令牌；远端是否可用以测试结果为准。</p>
+              )}
+
+              <div className="connector-actions">
+                <div className="tasks__actions">
+                  <button className="cv-button cv-button--secondary" type="button" disabled={testing || !selected.enabled} onClick={() => void runTest(selected)}>
+                    {testing ? '测试中…' : '连接测试'}
+                  </button>
+                  {canSeeTools(selected) && (
+                    <button className="cv-button cv-button--ghost" type="button" onClick={() => void openTools(selected)}>查看能力</button>
+                  )}
+                </div>
+              </div>
 
               <div className="connector-tools">
                 <h3>工具</h3>
                 {discovered.length === 0 ? (
-                  <p className="demo-muted">尚无发现结果。启用连接并发起测试后显示真实工具摘要。</p>
+                  <p className="demo-muted">尚无发现结果。启用连接、完成授权并发起测试后显示真实工具摘要。</p>
                 ) : (
                   <ul>
                     {discovered.map((tool) => {
@@ -548,63 +649,7 @@ export function ConnectorsView() {
                     })}
                   </ul>
                 )}
-                {usable.length > 0 && (
-                  <p className="demo-muted">获准且已发现：{usable.map((item) => item.name).join('、')}</p>
-                )}
-              </div>
-
-              <div className="connector-actions">
-                {selected.auth_method === 'personal_token' && (
-                  <>
-                    <label className="cv-field">
-                      <span className="cv-field__label">个人令牌（仅从此处提交，保存后不回显）</span>
-                      <input
-                        className="cv-input cv-mono"
-                        type="password"
-                        value={token}
-                        onChange={(event) => setToken(event.target.value)}
-                        placeholder="粘贴个人令牌"
-                      />
-                    </label>
-                    <div className="tasks__actions">
-                      <button
-                        className="cv-button cv-button--primary"
-                        type="button"
-                        disabled={busy || !token.trim()}
-                        onClick={() => void authorize(selected)}
-                      >
-                        保存令牌
-                      </button>
-                      <button
-                        className="cv-button cv-button--secondary"
-                        type="button"
-                        disabled={busy || !selected.authorized}
-                        onClick={() => void revoke(selected)}
-                      >
-                        本地撤销
-                      </button>
-                    </div>
-                    <p className="demo-muted">
-                      本地撤销只删除平台保存的凭据，不保证第三方令牌立即失效；已启动的运行可能仍持有凭据。
-                    </p>
-                  </>
-                )}
-                {selected.auth_method === 'none' && (
-                  <p className="demo-muted">该连接无需令牌；远端是否可用以测试结果为准。</p>
-                )}
-                <div className="tasks__actions">
-                  <button
-                    className="cv-button cv-button--secondary"
-                    type="button"
-                    disabled={testing || !selected.enabled}
-                    onClick={() => void runTest(selected)}
-                  >
-                    {testing ? '测试中…' : '连接测试'}
-                  </button>
-                  {!selected.enabled && (
-                    <span className="demo-muted">连接已停用，请先启用再测试。</span>
-                  )}
-                </div>
+                {usable.length > 0 && <p className="demo-muted">获准且已发现：{usable.map((item) => item.name).join('、')}</p>}
               </div>
             </>
           )}
@@ -617,12 +662,59 @@ export function ConnectorsView() {
             <h2>确认删除「{deleteTarget.name}」</h2>
             <p>删除为软删除：历史任务、对话与审计记录保留。停用和撤销不影响已经启动的运行。</p>
             <div className="tasks__actions">
-              <button className="cv-button cv-button--secondary" type="button" onClick={() => setDeleteTarget(null)}>
-                取消
-              </button>
-              <button className="cv-button cv-button--danger" type="button" disabled={busy} onClick={() => void confirmDelete()}>
-                确认删除
-              </button>
+              <button className="cv-button cv-button--secondary" type="button" onClick={() => setDeleteTarget(null)}>取消</button>
+              <button className="cv-button cv-button--danger" type="button" disabled={busy} onClick={() => void confirmDelete()}>确认删除</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {toolsFor && (
+        <div className="cv-dialog__overlay" role="presentation">
+          <div className="cv-dialog connector-tools-drawer" role="dialog" aria-modal="true" aria-label={`${toolsFor.name}能力`}>
+            <div className="cv-dialog__header">
+              <h2 className="cv-dialog__title">{toolsFor.name} · 能力</h2>
+            </div>
+            <div className="cv-dialog__body cv-scrollbar-thin">
+              {toolsLoading ? (
+                <p className="demo-muted">正在读取工具清单…</p>
+              ) : toolsError ? (
+                <div className="cv-alert cv-alert--danger" role="alert">{toolsError}</div>
+              ) : toolsResult && toolsResult.discovered_tools.length > 0 ? (
+                <div className="connector-tools">
+                  <p className="demo-muted">
+                    发现 {toolsResult.discovered_tools.length} 个工具 · {timeOf(toolsResult.test_checked_at)}
+                  </p>
+                  {toolsResult.discovered_tools.map((tool) => {
+                    const params = toolParams(tool)
+                    return (
+                      <div className="ct-tool" key={tool.name}>
+                        <div className="ct-tool__head"><code className="cv-mono">{tool.name}</code></div>
+                        {tool.description && <p className="ct-tool__desc">{tool.description}</p>}
+                        {params.length > 0 && (
+                          <details>
+                            <summary>参数 {params.length}</summary>
+                            <ul>
+                              {params.map((param) => (
+                                <li key={param.name}>
+                                  <code className="cv-mono">{param.name}</code>
+                                  {param.type && <> · {param.type}</>}
+                                  {param.required && <span className="ct-required">必填</span>}
+                                </li>
+                              ))}
+                            </ul>
+                          </details>
+                        )}
+                      </div>
+                    )
+                  })}
+                </div>
+              ) : (
+                <p className="demo-muted">没有发现可用工具。</p>
+              )}
+            </div>
+            <div className="cv-dialog__footer">
+              <button className="cv-button cv-button--secondary" type="button" onClick={() => { setToolsFor(null); setToolsResult(null) }}>关闭</button>
             </div>
           </div>
         </div>

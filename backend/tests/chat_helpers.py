@@ -18,6 +18,7 @@ from typing import Any
 import pytest
 from alembic import command
 from alembic.config import Config as AlembicConfig
+from alembic.script import ScriptDirectory
 from fastapi.testclient import TestClient
 from pytest import MonkeyPatch
 from sqlalchemy import create_engine, select, text
@@ -107,6 +108,12 @@ def create_chat_database():
         patcher.setattr(settings, "db_name", url.database)
         command.upgrade(alembic, "head")
     return engine
+
+
+def current_alembic_head() -> str:
+    """The revision a freshly created test schema must be migrated to."""
+    alembic = AlembicConfig(str(BACKEND / "alembic.ini"))
+    return ScriptDirectory.from_config(alembic).get_current_head()
 
 
 def drop_chat_database(engine) -> None:

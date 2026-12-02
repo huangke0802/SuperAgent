@@ -19,7 +19,10 @@ PROTOCOL_STREAMABLE_HTTP = "streamable_http"
 
 AUTH_NONE = "none"
 AUTH_PERSONAL_TOKEN = "personal_token"
-AUTH_METHODS = (AUTH_NONE, AUTH_PERSONAL_TOKEN)
+# A company token is configured on the integration; it is never an employee's
+# personal credential and is never taken from a browser request.
+AUTH_SHARED_TOKEN = "shared_token"
+AUTH_METHODS = (AUTH_NONE, AUTH_PERSONAL_TOKEN, AUTH_SHARED_TOKEN)
 
 # The internal MCP server of lesson 10 keeps this name. A connector may not
 # take it: the internal tool namespace must never be overridden.

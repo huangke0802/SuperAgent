@@ -6,6 +6,7 @@ import { AutomationsView } from './components/AutomationsView'
 import { ChatWorkspace } from './components/ChatWorkspace'
 import { ConnectorsView } from './components/ConnectorsView'
 import { DeliverablesView } from './components/DeliverablesView'
+import { IntegrationsView } from './components/IntegrationsView'
 import { LoginView } from './components/LoginView'
 import { ModelsView } from './components/ModelsView'
 import { PersonalSettingsView } from './components/PersonalSettingsView'
@@ -14,7 +15,7 @@ import { SkillsView } from './components/SkillsView'
 import { TasksView } from './components/TasksView'
 import { buildHref, navigate, useRoute } from './router.ts'
 
-type ViewKey = 'workspace' | 'tasks' | 'automations' | 'deliverables' | 'admin'
+type ViewKey = 'workspace' | 'tasks' | 'automations' | 'deliverables' | 'connectors' | 'admin'
 
 type AuthState =
   | { status: 'loading' }
@@ -26,7 +27,6 @@ const NAV_ITEMS: { key: ViewKey; label: string }[] = [
   { key: 'tasks', label: '任务' },
   { key: 'automations', label: '自动化' },
   { key: 'deliverables', label: '工作成果' },
-  { key: 'admin', label: '管理' },
 ]
 
 const ADMIN_SECTIONS = [
@@ -35,6 +35,7 @@ const ADMIN_SECTIONS = [
   { key: 'agents', label: 'Agent 管理' },
   { key: 'models', label: '模型配置' },
   { key: 'skills', label: 'Skill 管理' },
+  { key: 'integrations', label: '连接配置' },
   { key: 'connectors', label: '外部连接' },
   { key: 'usage', label: '用量' },
 ] as const
@@ -47,11 +48,12 @@ const ADMIN_PLACEHOLDERS: Record<AdminKey, string> = {
   agents: 'Agent 配置尚未实现，不展示虚构的 Agent 账号。',
   models: '模型配置尚未实现，不展示示例密钥或模型状态。',
   skills: 'Skill 管理，运行时加载将在后续课程实现。',
+  integrations: '配置公司级 OAuth 应用与站点地址。',
   connectors: '配置外部 MCP 服务、个人授权与工具范围。',
   usage: '用量统计尚未实现；未知用量不会按零展示。',
 }
 
-function AdminView() {
+function AdminView({ isAdmin }: { isAdmin: boolean }) {
   const [section, setSection] = useState<AdminKey>('overview')
   const current = ADMIN_SECTIONS.find((item) => item.key === section) ?? ADMIN_SECTIONS[0]
 
@@ -79,9 +81,11 @@ function AdminView() {
               ? '分别管理本机 CLI 引擎、模型服务和 CLI 绑定。'
               : section === 'skills'
                 ? 'Skill 管理，运行时加载将在后续课程实现。'
-                : section === 'connectors'
-                  ? '配置 Streamable HTTP MCP、个人授权与工具发现。'
-                  : '管理入口 · 尚未实现'}
+                : section === 'integrations'
+                  ? '公司在外部系统上的应用；员工在「资源 → 连接」用本人账号授权。'
+                  : section === 'connectors'
+                    ? '配置 Streamable HTTP MCP、个人授权与工具发现。'
+                    : '管理入口 · 尚未实现'}
           </p>
         </div>
         <div className="admin__body">
@@ -89,8 +93,10 @@ function AdminView() {
             <ModelsView />
           ) : section === 'skills' ? (
             <SkillsView />
+          ) : section === 'integrations' ? (
+            <IntegrationsView />
           ) : section === 'connectors' ? (
-            <ConnectorsView />
+            <ConnectorsView isAdmin={isAdmin} />
           ) : section === 'overview' ? (
             <div className="placeholder-grid">
               {ADMIN_SECTIONS.filter((item) => item.key !== 'overview').map((item) => (
@@ -117,6 +123,7 @@ export default function App() {
   const [auth, setAuth] = useState<AuthState>({ status: 'loading' })
   const [justChangedPassword, setJustChangedPassword] = useState(false)
   const [view, setView] = useState<ViewKey>('workspace')
+  const [resourcesOpen, setResourcesOpen] = useState(false)
   const [taskGoal, setTaskGoal] = useState<string | null>(null)
   const [taskSourceSessionId, setTaskSourceSessionId] = useState<string | null>(null)
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null)
@@ -278,6 +285,48 @@ export default function App() {
               {item.label}
             </button>
           ))}
+          <div
+            className={`topmenu ${view === 'connectors' ? 'is-active' : ''} ${
+              resourcesOpen ? 'is-open' : ''
+            }`}
+            onMouseLeave={() => setResourcesOpen(false)}
+          >
+            <button
+              className="topmenu__btn"
+              type="button"
+              aria-haspopup="menu"
+              aria-expanded={resourcesOpen}
+              onClick={() => setResourcesOpen((open) => !open)}
+            >
+              资源
+              {view === 'connectors' && <span className="topmenu__current">连接</span>}
+              <span className="user__caret" aria-hidden="true" />
+            </button>
+            <div className="topmenu__panel" role="menu">
+              <nav className="nav" aria-label="资源菜单">
+                <button
+                  className={`nav__item ${view === 'connectors' ? 'is-active' : ''}`}
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setView('connectors')
+                    setResourcesOpen(false)
+                  }}
+                >
+                  <span className="nav__dot" />
+                  连接
+                </button>
+              </nav>
+            </div>
+          </div>
+          <button
+            className={`topnav__admin ${view === 'admin' ? 'is-active' : ''}`}
+            type="button"
+            aria-current={view === 'admin' ? 'page' : undefined}
+            onClick={() => setView('admin')}
+          >
+            管理
+          </button>
         </nav>
         <div className="topbar__right topbar__account">
           <span className="topbar__identity">
@@ -320,7 +369,10 @@ export default function App() {
         )}
         {view === 'automations' && <AutomationsView onOpenTask={openTask} />}
         {view === 'deliverables' && <DeliverablesView onOpenTask={openTask} />}
-        {view === 'admin' && <AdminView />}
+        {view === 'connectors' && (
+          <ConnectorsView mode="resource" isAdmin={auth.identity.is_admin} />
+        )}
+        {view === 'admin' && <AdminView isAdmin={auth.identity.is_admin} />}
       </div>
     </>
   )

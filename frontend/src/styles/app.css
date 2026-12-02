@@ -2152,3 +2152,149 @@
 .connector-detail .cv-dialog__overlay .cv-dialog {
   padding: var(--sp-4);
 }
+
+/* 13 Connections: company integrations and resource connector authorization. */
+.integrations-table .cv-table {
+  min-width: 720px;
+}
+
+.connector-table {
+  min-width: 900px;
+}
+
+.connector-table td {
+  vertical-align: top;
+}
+
+.integration-name,
+.connector-name {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  color: var(--text-head);
+  font-weight: 600;
+}
+
+.connector-tag {
+  border-radius: var(--r-full);
+  background: var(--bg-zone);
+  color: var(--text-aux);
+  padding: 2px var(--sp-2);
+  font: var(--font-micro);
+}
+
+.integration-fields {
+  display: grid;
+  gap: var(--sp-1);
+  color: var(--text-body);
+  font: var(--font-caption);
+}
+
+.integration-fields > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-1);
+}
+
+.integration-missing {
+  color: var(--color-warning);
+}
+
+.integration-switch-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  color: var(--text-body);
+  font: var(--font-body);
+}
+
+.integration-callback {
+  display: grid;
+  gap: var(--sp-2);
+  border-radius: var(--r-md);
+  background: var(--bg-zone);
+  padding: var(--sp-3);
+}
+
+.integration-callback code {
+  color: var(--text-head);
+  font: var(--font-caption);
+  overflow-wrap: anywhere;
+}
+
+.integration-steps {
+  display: grid;
+  gap: var(--sp-1);
+  margin: 0;
+  padding-left: var(--sp-5);
+  color: var(--text-body);
+  font: var(--font-body);
+}
+
+.integration-steps li {
+  overflow-wrap: anywhere;
+}
+
+.connector-table code {
+  display: inline-block;
+  margin-top: var(--sp-1);
+  color: var(--text-aux);
+  font: var(--font-micro);
+  overflow-wrap: anywhere;
+}
+
+.connector-mine {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-1);
+}
+
+.connector-tools-drawer {
+  width: min(560px, 92vw);
+}
+
+.ct-tool {
+  display: grid;
+  gap: var(--sp-1);
+  border: 1px solid var(--border-light);
+  border-radius: var(--r-md);
+  background: var(--bg-card);
+  padding: var(--sp-3);
+}
+
+.ct-tool__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+}
+
+.ct-tool__desc {
+  margin: 0;
+  color: var(--text-body);
+  font: var(--font-caption);
+  overflow-wrap: anywhere;
+}
+
+.ct-tool details {
+  color: var(--text-aux);
+  font: var(--font-caption);
+}
+
+.ct-tool details summary {
+  cursor: pointer;
+}
+
+.ct-tool details ul {
+  display: grid;
+  gap: var(--sp-1);
+  margin: var(--sp-2) 0 0;
+  padding-left: var(--sp-4);
+}
+
+.ct-required {
+  margin-left: var(--sp-2);
+  color: var(--color-warning);
+  font: var(--font-micro);
+}

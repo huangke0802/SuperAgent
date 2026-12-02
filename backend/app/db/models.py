@@ -726,6 +726,32 @@ class McpAuditLog(Base):
     created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
 
 
+class Integration(Base):
+    """Company-wide settings for one outside application.
+
+    Secret values are Fernet ciphertext produced by the connector crypto
+    module; the browser only ever receives `set=true`, never the plaintext or
+    the ciphertext. System connector rows are generated from these settings.
+    """
+
+    __tablename__ = "integrations"
+    __table_args__ = (
+        UniqueConstraint("identity_id", "key", name="uq_integrations_identity_key"),
+        Index("ix_integrations_identity", "identity_id", "key"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    identity_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    key: Mapped[str] = mapped_column(String(64), nullable=False)
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    values: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    created_by: Mapped[str] = mapped_column(String(64), nullable=False)
+    updated_by: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+
+
 class Connector(Base):
     """An external MCP server definition. No credential is stored in this table.
 

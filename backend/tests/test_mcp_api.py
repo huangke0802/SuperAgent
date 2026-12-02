@@ -23,7 +23,7 @@ from app.db.models import (
     utc_now,
 )
 from app.mcp.config import CONFIRM_TOOLS, DISCUSSION_TOOLS
-from tests.chat_helpers import CHAT_PREFIX, new_session, wait_finished
+from tests.chat_helpers import CHAT_PREFIX, current_alembic_head, new_session, wait_finished
 from tests.mcp_helpers import (
     build_mcp_test_app,
     mcp_call,
@@ -76,7 +76,7 @@ def test_migration_0011_creates_all_tables(chat_database) -> None:
     }.issubset(columns)
     with chat_database.connect() as connection:
         version = connection.execute(text("SELECT version_num FROM alembic_version")).scalar()
-    assert version == "0012"
+    assert version == current_alembic_head()
 
 
 def test_real_client_handshake_list_and_unknown_tool(mcp_env) -> None:

@@ -12,9 +12,31 @@ export type Connector = {
   description: string
   endpoint: string
   protocol: string
-  auth_method: 'none' | 'personal_token'
+  auth_method: 'none' | 'personal_token' | 'shared_token' | 'oauth'
   enabled: boolean
   authorized: boolean
+  kind: string
+  system: boolean
+  transport: string
+  status:
+    | 'disabled'
+    | 'notSetUp'
+    | 'noToken'
+    | 'ready'
+    | 'connected'
+    | 'error'
+  last_error: string | null
+  needs_authorization: boolean
+  account: string | null
+  oauth_configured: boolean
+  company_secret_set: boolean
+  authorized_count: number
+  set_up: boolean
+  site: string | null
+  needs_account: boolean
+  token_env: string | null
+  usage: string
+  bind_code: string | null
   config_revision: number
   test_status:
     | 'disabled'
@@ -37,7 +59,7 @@ export type ConnectorPayload = {
   name: string
   description: string
   endpoint: string
-  auth_method: 'none' | 'personal_token'
+  auth_method: 'none' | 'personal_token' | 'shared_token'
   allowed_tools: string[]
 }
 
@@ -115,7 +137,7 @@ export const deleteConnector = (connectorId: string) =>
     method: 'DELETE',
   })
 
-export const saveCredential = (connectorId: string, token: string) =>
+export const saveCredential = (connectorId: string, token: string, account?: string) =>
   request<{
     connector_id: string
     authorized: boolean
@@ -124,7 +146,7 @@ export const saveCredential = (connectorId: string, token: string) =>
     message: string
   }>(`/${encodeURIComponent(connectorId)}/credential`, {
     method: 'PUT',
-    body: JSON.stringify({ token }),
+    body: JSON.stringify({ token, account: account || undefined }),
   })
 
 export const revokeCredential = (connectorId: string) =>

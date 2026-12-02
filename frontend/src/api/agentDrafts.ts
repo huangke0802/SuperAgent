@@ -66,8 +66,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   } catch {
     body = null
   }
-  const successful = body != null && (body.code === 'OK' || body.code === 0)
-  if (!response.ok || !successful) {
+  if (!response.ok || body == null || (body.code !== 'OK' && body.code !== 0)) {
     const code =
       typeof body?.code === 'string'
         ? body.code

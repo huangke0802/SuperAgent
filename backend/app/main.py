@@ -19,6 +19,7 @@ from .api.routes import (
     connectors,
     drafts,
     health,
+    integrations,
     models,
     skills,
     tasks,
@@ -158,6 +159,8 @@ def create_app(*, chat_enabled: bool = True) -> FastAPI:
     app.include_router(skills.router, prefix="/api/v1")
     # Connectors only need the database and the identity context.
     app.include_router(connectors.router, prefix="/api/v1")
+    # Company-wide integration settings; the matching connector rows are read-only.
+    app.include_router(integrations.router, prefix="/api/v1")
     app.router.lifespan_context = application_lifespan(chat_enabled=chat_enabled)
     if chat_enabled:
         app.include_router(chat.router, prefix="/api/v1")

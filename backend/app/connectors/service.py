@@ -15,11 +15,16 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from ..core.config import Settings, settings as default_settings
 from ..db import session as db_session
-from ..db.models import Connector, utc_now
+from ..db.models import Connector, ConnectorCredential, Integration, utc_now
+from ..integrations.definitions import (
+    DEFINITIONS_BY_KEY,
+    system_connector_id,
+    system_definition_for,
+)
 from . import storage
 from .config import (
     AUTH_METHODS,
@@ -53,6 +58,24 @@ STATUS_UNTESTED = "untested"
 STATUS_STALE = "stale"
 # The status shown for a disabled connector.
 STATUS_DISABLED = "disabled"
+# Java-style page states derived from enablement, setup, authorization and test.
+PAGE_DISABLED = "disabled"
+PAGE_NOT_SET_UP = "notSetUp"
+PAGE_NO_TOKEN = "noToken"
+PAGE_READY = "ready"
+PAGE_CONNECTED = "connected"
+PAGE_ERROR = "error"
+
+
+def _is_system(connector_id: str) -> bool:
+    return connector_id.startswith("sys_") or connector_id.startswith(system_connector_id(""))
+
+
+def _ensure_system_connectors(identity_id: str, actor: str, app_settings: Settings) -> None:
+    """Create the read-only rows the Java page shows for every employee."""
+    from ..integrations.service import IntegrationService
+
+    IntegrationService(app_settings).ensure(identity_id, actor)
 
 
 @dataclass(frozen=True)
@@ -127,7 +150,7 @@ def _description(value: Any) -> str:
 def _auth_method(value: Any) -> str:
     method = _text(value) or AUTH_NONE
     if method not in AUTH_METHODS:
-        raise _invalid("认证方式只支持 none 或 personal_token")
+        raise _invalid("认证方式只支持 none、personal_token 或 shared_token")
     return method
 
 
@@ -202,6 +225,13 @@ class ConnectorService:
 
     def update(self, identity_id: str, actor: str, connector_id: str, payload: Any) -> dict[str, Any]:
         """Change the shared configuration. Old test results become stale."""
+        if _is_system(connector_id):
+            raise ConnectorError(
+                403,
+                "CONNECTOR_SYSTEM_READONLY",
+                "系统连接由连接配置管理，只能启用或停用",
+            )
+        _ensure_system_connectors(identity_id, actor, self.app_settings)
         body = payload if isinstance(payload, dict) else {}
         name = _name(body.get("name"))
         description = _description(body.get("description"))
@@ -243,6 +273,12 @@ class ConnectorService:
 
     def remove(self, identity_id: str, actor: str, connector_id: str) -> dict[str, Any]:
         """Soft delete. The history keeps its ownership."""
+        if _is_system(connector_id):
+            raise ConnectorError(
+                403,
+                "CONNECTOR_SYSTEM_READONLY",
+                "系统连接由连接配置管理，不能删除",
+            )
         with db_session.SessionLocal() as db, db.begin():
             deleted = storage.delete_connector(
                 db, identity_id=identity_id, connector_id=connector_id, actor=actor
@@ -250,6 +286,7 @@ class ConnectorService:
             return {"connector_id": connector_id, "deleted": deleted}
 
     def listing(self, identity_id: str, actor: str) -> dict[str, Any]:
+        _ensure_system_connectors(identity_id, actor, self.app_settings)
         with db_session.SessionLocal() as db:
             rows = storage.list_connectors(db, identity_id)
             return {
@@ -260,6 +297,7 @@ class ConnectorService:
             }
 
     def detail(self, identity_id: str, actor: str, connector_id: str) -> dict[str, Any]:
+        _ensure_system_connectors(identity_id, actor, self.app_settings)
         with db_session.SessionLocal() as db:
             row = storage.get_connector(db, identity_id, connector_id)
             return self._summary(db, row, identity_id, actor, include_discovered=True)
@@ -268,10 +306,12 @@ class ConnectorService:
 
     def save_credential(self, identity_id: str, actor: str, connector_id: str, payload: Any) -> dict[str, Any]:
         """Store or replace the current identity's token. Never returns it."""
+        _ensure_system_connectors(identity_id, actor, self.app_settings)
         body = payload if isinstance(payload, dict) else {}
         token = _text(body.get("token"))
         if not token:
             raise _invalid("个人令牌不能为空")
+        account = _text(body.get("account"))
         with db_session.SessionLocal() as db, db.begin():
             row = storage.get_connector(db, identity_id, connector_id)
             if row.auth_method == AUTH_NONE:
@@ -285,7 +325,7 @@ class ConnectorService:
                 identity_id=identity_id,
                 owner=actor,
                 token_cipher=cipher,
-                account_hint=account_hint(token),
+                account_hint=account or account_hint(token),
             )
             return {
                 "connector_id": connector_id,
@@ -298,6 +338,7 @@ class ConnectorService:
 
     def revoke_credential(self, identity_id: str, actor: str, connector_id: str) -> dict[str, Any]:
         """Delete the stored credential locally. Not a remote revocation."""
+        _ensure_system_connectors(identity_id, actor, self.app_settings)
         with db_session.SessionLocal() as db, db.begin():
             storage.get_connector(db, identity_id, connector_id)
             revoked = storage.revoke_credential(db, connector_id=connector_id, owner=actor)
@@ -316,6 +357,7 @@ class ConnectorService:
         No business tool is called. A disabled connector is refused before any
         external connection is made.
         """
+        _ensure_system_connectors(identity_id, actor, self.app_settings)
         with db_session.SessionLocal() as db:
             row = storage.get_connector(db, identity_id, connector_id)
             if not row.enabled:
@@ -411,6 +453,9 @@ class ConnectorService:
         """
         if not allowed_ids:
             return []
+        # System rows are for the management UI and the internal MCP server is
+        # already injected by the chat/task services; never add them twice.
+        allowed_ids = tuple(item for item in allowed_ids if not _is_system(item))
         selections: list[ConnectorSelection] = []
         with db_session.SessionLocal() as db:
             for connector_id in allowed_ids:
@@ -467,18 +512,132 @@ class ConnectorService:
         credential = storage.credential_for(db, row.id, actor)
         version = credential.credential_version if credential else 0
         test = storage.latest_test(db, row.id, actor)
-        status, checked_at = self._test_status(row, test, version)
+        test_status, checked_at = self._test_status(row, test, version)
         usable = self._usable_tools(row, test)
-        return storage.connector_payload(
+        payload = storage.connector_payload(
             row,
             authorized=credential is not None,
-            test_status=status,
+            test_status=test_status,
             test_checked_at=checked_at,
             available_tool_count=len(usable),
             allowed_tools=list(row.allowed_tools),
             usable_tools=usable,
             include_discovered=include_discovered,
         )
+
+        definition = system_definition_for(row.id)
+        integration: Integration | None = None
+        if definition is not None and definition.key in DEFINITIONS_BY_KEY:
+            integration = db.scalar(
+                select(Integration).where(
+                    Integration.identity_id == identity_id,
+                    Integration.key == definition.key,
+                )
+            )
+        values = dict((integration.values or {}) if integration is not None else {})
+        set_up = True
+        if definition is not None and definition.key in DEFINITIONS_BY_KEY:
+            set_up = bool(
+                integration
+                and integration.enabled
+                and all(
+                    values.get(spec.key) or spec.default for spec in definition.fields
+                )
+            )
+        company_secret_set = bool(
+            integration
+            and any(
+                values.get(spec.key)
+                for spec in definition.fields
+                if spec.secret
+            )
+        ) if definition is not None else False
+        needs_authorization = row.auth_method in ("personal_token", "oauth")
+        page_status = self._page_status(
+            row,
+            definition,
+            set_up=set_up,
+            company_secret_set=company_secret_set,
+            needs_authorization=needs_authorization,
+            authorized=credential is not None,
+            test_status=test_status,
+        )
+        authorized_count = int(
+            db.scalar(
+                select(func.count())
+                .select_from(ConnectorCredential)
+                .where(
+                    ConnectorCredential.connector_id == row.id,
+                    ConnectorCredential.revoked_at.is_(None),
+                )
+            )
+            or 0
+        )
+        payload.update(
+            {
+                "kind": definition.kind if definition is not None else "mcp",
+                "system": definition is not None,
+                "transport": row.protocol,
+                "status": page_status,
+                "last_error": (
+                    test.error_message if page_status == PAGE_ERROR and test else None
+                ),
+                "needs_authorization": needs_authorization,
+                "account": credential.account_hint if credential is not None else None,
+                "oauth_configured": bool(
+                    definition is not None
+                    and definition.auth_method == "oauth"
+                    and set_up
+                ),
+                "company_secret_set": company_secret_set,
+                "authorized_count": authorized_count,
+                "set_up": set_up,
+                "site": values.get("url") if definition is not None and definition.site else None,
+                "needs_account": bool(definition.needs_account) if definition is not None else False,
+                "token_env": definition.token_env if definition is not None else None,
+                "usage": definition.usage if definition is not None else "Agent 工具",
+                "bind_code": None,
+            }
+        )
+        return payload
+
+    @staticmethod
+    def _page_status(
+        row,  # noqa: ANN001
+        definition,  # noqa: ANN001
+        *,
+        set_up: bool,
+        company_secret_set: bool,
+        needs_authorization: bool,
+        authorized: bool,
+        test_status: str,
+    ) -> str:
+        if not row.enabled:
+            return PAGE_DISABLED
+        if not set_up:
+            return PAGE_NOT_SET_UP
+        if (
+            definition is not None
+            and definition.auth_method == "shared_token"
+            and not company_secret_set
+        ):
+            return PAGE_NO_TOKEN
+        if needs_authorization and not authorized:
+            return PAGE_NO_TOKEN
+        if test_status == STATUS_AVAILABLE:
+            if definition is not None and definition.kind in ("builtin", "feishu", "dingtalk"):
+                return PAGE_CONNECTED
+            return PAGE_READY
+        if test_status in {
+            STATUS_AUTHORIZATION_REQUIRED,
+            STATUS_STALE,
+            "unreachable",
+            "protocol_error",
+        }:
+            return PAGE_ERROR
+        if needs_authorization and not authorized:
+            return PAGE_NO_TOKEN
+        return PAGE_READY
 
     def _test_status(
         self,
