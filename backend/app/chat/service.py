@@ -14,6 +14,13 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any
 
+from ..admission.contracts import (
+    AdmissionBlocked,
+    AdmissionDecision,
+    AdmissionRequest,
+    RunKind,
+)
+from ..admission.service import AdmissionService
 from ..auth.context import identity_for
 from ..connectors.injection import allowed_connector_ids, build_injection
 from ..core.config import Settings, settings
@@ -130,6 +137,9 @@ class ActiveTurn:
         self.mcp_config: RunCliConfig | None = None
         # The external connectors granted to this run: ids, versions and tools.
         self.connector_scope: tuple[dict[str, Any], ...] = ()
+        # Admission facts live with the turn so the final save can settle once.
+        self.admission: AdmissionDecision | None = None
+        self.admission_principal: Any | None = None
 
 
 class _Collector:
@@ -211,10 +221,12 @@ class ChatService:
         sse_queue_bytes: int = 1024 * 1024,
         heartbeat_seconds: float = 15.0,
         mcp_cfg: McpConfig | None = None,
+        admission: AdmissionService | None = None,
     ) -> None:
         self.cfg = cfg
         self.runtime = runtime
         self.mcp_cfg = mcp_cfg or mcp_config_from(settings)
+        self.admission = admission or AdmissionService()
         self.heartbeat_seconds = heartbeat_seconds
         self._max_events = sse_queue_events
         self._max_bytes = sse_queue_bytes
@@ -402,6 +414,12 @@ class ChatService:
     async def send(self, session_id: str, content: str, request_id: str | None) -> ActiveTurn:
         """Record the send, queue `accepted`, and leave the turn ready to start."""
         await self._verify_session_owner(session_id)
+        try:
+            self.admission.check_text(content)
+        except AdmissionBlocked as exc:
+            # Nothing has been persisted yet: no user message, no assistant
+            # placeholder and no Run survive a rejected input.
+            raise ChatError(422, "SENSITIVE_INPUT", exc.message, exc.data) from None
         if session_id in self._save_failed:
             raise session_busy(
                 "save_failed", {"code": "save_failed", "message": safe_message("save_failed")}
@@ -628,6 +646,39 @@ class ChatService:
                 config_home=selection.config_home if bound else None,
                 provider_env_ref=selection.provider_env_ref if bound else None,
             )
+            try:
+                principal = self.admission.principal_for(identity_id)
+                decision = await asyncio.to_thread(
+                    self.admission.admit,
+                    AdmissionRequest(
+                        principal=principal,
+                        run_kind=RunKind.CHAT,
+                        platform_run_id=record.run_id,
+                        text=record.content,
+                        task_type="chat",
+                        requested_model=request.model_id,
+                        session_binding=record.session_ref,
+                        request_id=record.run_id,
+                    ),
+                )
+            except AdmissionBlocked as exc:
+                logger.warning(
+                    "chat run blocked at admission",
+                    extra={
+                        "run_id": record.run_id,
+                        "error_code": exc.code,
+                        "error_category": "admission_blocked",
+                    },
+                )
+                turn.channel.publish(
+                    "error",
+                    {"code": exc.code, "message": exc.message},
+                    self._base(turn),
+                )
+                await self._complete(turn, None, _failed(turn.run_id, "admission_blocked"))
+                return
+            turn.admission = decision
+            turn.admission_principal = principal
             try:
                 env = await self._prepare_mcp_run(turn, record, identity_id)
             except Exception:  # noqa: BLE001 - no token means no uncontrolled MCP access
@@ -903,6 +954,7 @@ class ChatService:
             )
             self._mark_save_failed(turn)
             saved = False
+        await self._finalize_admission(turn, outcome)
         base = self._base(turn)
         if saved and outcome.error_category and not turn.error_published:
             # A failed turn always delivers an error before it ends.
@@ -938,6 +990,35 @@ class ChatService:
     async def _persist(self, outcome: TurnOutcome) -> bool:
         """Write the final result, retrying only the database write."""
         return await self._retry(outcome.run_id, "final", lambda: self._save(outcome))
+
+    async def _finalize_admission(self, turn: ActiveTurn, outcome: TurnOutcome) -> None:
+        """Settle or release a reservation once the Run reached a terminal state."""
+        if turn.admission is None or turn.admission.reservation is None:
+            return
+        try:
+            await asyncio.to_thread(
+                self.admission.finalize_decision,
+                turn.admission,
+                turn.admission_principal,
+                outcome.usage,
+                status=outcome.status,
+                error_code=outcome.error_category,
+                request_id=turn.run_id,
+            )
+        except AdmissionBlocked as exc:
+            logger.warning(
+                "chat admission finalization failed",
+                extra={
+                    "run_id": turn.run_id,
+                    "error_code": exc.code,
+                    "error_category": "admission_blocked",
+                },
+            )
+        except Exception as exc:  # noqa: BLE001 - never lose the run's final state
+            logger.warning(
+                "chat admission finalization failed",
+                extra={"run_id": turn.run_id, "error_type": type(exc).__name__},
+            )
 
     async def _retry(self, run_id: str, write: str, action: Callable[[], None]) -> bool:
         """Run one database write, retrying a few times. Whatever produced its

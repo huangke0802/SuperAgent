@@ -154,6 +154,28 @@ class Settings(BaseSettings):
     connector_chat_allowed: str = ""
     connector_task_allowed: str = ""
 
+    # 13 Inbox. Mock-only teaching source; all policies default to closed.
+    inbox_mock_enabled: bool = False
+    inbox_scan_interval_seconds: float = Field(default=5.0, gt=0, le=3600)
+    inbox_p1_waiting_duration_seconds: float = Field(default=3600.0, ge=0, le=86400)
+    inbox_p2_waiting_duration_seconds: float = Field(default=86400.0, ge=0, le=30 * 86400)
+    inbox_max_batch_events: int = Field(default=50, ge=1, le=50)
+    inbox_max_batch_bytes: int = Field(default=64 * 1024, ge=4096)
+    inbox_max_text_bytes: int = Field(default=32 * 1024, ge=1024, le=1024 * 1024)
+    inbox_max_attempts: int = Field(default=3, ge=1, le=3)
+    inbox_retry_backoff_seconds: str = "60,300"
+    inbox_draft_ttl_seconds: float = Field(default=1800.0, gt=0, le=7 * 86400)
+    inbox_auto_create_enabled: bool = False
+    inbox_advancement_enabled: bool = False
+    inbox_max_advancements_per_day: int = Field(default=10, ge=1, le=1000)
+    inbox_track_interval_seconds: float = Field(default=10.0, gt=0, le=3600)
+
+    # 15 Cost governance. Sensitive-text checks always run; routing and Token
+    # reservation need the 0017 tables and are switched off until configured.
+    cost_admission_enabled: bool = False
+    # IANA zone used to derive the monthly quota period; fixed for the period.
+    cost_timezone: str = "UTC"
+
     def database_url(self) -> str:
         user = quote_plus(self.db_user)
         password = quote_plus(self.db_password)

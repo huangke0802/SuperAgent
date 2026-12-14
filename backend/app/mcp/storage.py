@@ -401,10 +401,14 @@ def consume_draft(
     identity_id: str,
     draft_id: str,
     task: Task,
-    chat_run_id: str,
+    chat_run_id: str | None,
     now: datetime | None = None,
 ) -> TaskDraftRecord:
-    """The conditional update is the single-winner gate for create_task."""
+    """The conditional update is the single-winner gate for create_task.
+
+    Inbox drafts pass ``None``: they are consumed by the HTTP confirm endpoint,
+    never by a chat run or an MCP grant.
+    """
     now = now or utc_now()
     row = get_draft(db, identity_id, draft_id, for_update=True)
     if row.status == "consumed":

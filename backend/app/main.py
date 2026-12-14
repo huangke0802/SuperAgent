@@ -13,17 +13,24 @@ from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .api.routes import (
+    admin,
+    agents,
     auth,
     automations,
     chat,
     connectors,
+    cost,
+    directory,
     drafts,
     health,
+    inbox,
     integrations,
     models,
+    projects,
     skills,
     tasks,
 )
+from .admission.service import AdmissionService
 from .automation.config import automation_config_from
 from .automation.errors import AutomationError
 from .automation.service import AutomationService
@@ -32,10 +39,15 @@ from .auth.security import CSRF_HEADER, CSRF_HEADER_VALUE, SESSION_COOKIE_NAME
 from .auth.service import bootstrap_legacy_identity
 from .chat.errors import ChatError
 from .chat.service import ChatService, chat_config_from
+from .collaboration.common import CollabError
+from .cost.service import CostService
 from .connectors.errors import ConnectorError
 from .core.config import settings
 from .core.logging import configure_logging
 from .core.responses import failure, request_id_for
+from .inbox.config import inbox_config_from
+from .inbox.errors import InboxError
+from .inbox.service import InboxService
 from .mcp.config import mcp_config_from
 from .mcp.errors import DraftError
 from .mcp.server import build_mcp_app
@@ -65,12 +77,18 @@ class _TaskServiceProxy:
 async def chat_lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Build the Runtime once per process and own the chat background turns."""
     runtime = build_manager(runtime_config_from_settings(settings))
+    # One admission gate for Chat and Inbox: routing and Token reservation are
+    # decided before a CLI starts, never after.
+    cost_service = CostService(timezone_name=settings.cost_timezone)
+    admission = AdmissionService(cost_service)
+    app.state.cost = cost_service
     service = ChatService(
         chat_config_from(settings, runtime.config),
         runtime,
         sse_queue_events=settings.chat_sse_queue_events,
         sse_queue_bytes=settings.chat_sse_queue_bytes,
         heartbeat_seconds=settings.chat_heartbeat_seconds,
+        admission=admission,
     )
     app.state.chat = service
     task_cfg = task_config_from(settings, runtime.config)
@@ -82,6 +100,11 @@ async def chat_lifespan(app: FastAPI) -> AsyncIterator[None]:
         watchdog_interval_seconds=settings.task_watchdog_interval_seconds,
     )
     app.state.tasks = task_service
+    inbox_service = InboxService(
+        inbox_config_from(settings, runtime.config), runtime, task_service, admission=admission
+    )
+    inbox_service.recover(inbox_service.cfg.default_identity_id, inbox_service.cfg.default_owner_user_id)
+    app.state.inbox = inbox_service
     automation_service = AutomationService(
         automation_config_from(settings, task_cfg),
         task_service,
@@ -107,10 +130,12 @@ async def chat_lifespan(app: FastAPI) -> AsyncIterator[None]:
             extra={"event_type": "task_recovery", "error_category": "service_interrupted"},
         )
     await automation_service.start()
+    await inbox_service.start()
     try:
         yield
     finally:
         # In-flight work is left in the database; the Runtime then stops and cleans every run.
+        await inbox_service.shutdown()
         await automation_service.shutdown()
         await task_service.shutdown()
         await service.shutdown()
@@ -161,11 +186,20 @@ def create_app(*, chat_enabled: bool = True) -> FastAPI:
     app.include_router(connectors.router, prefix="/api/v1")
     # Company-wide integration settings; the matching connector rows are read-only.
     app.include_router(integrations.router, prefix="/api/v1")
+    # Cost governance only needs the database and the identity context; its
+    # router carries the full prefix and creates the service lazily.
+    app.include_router(cost.router)
+    # Section 14 collaboration only needs auth and the database.
+    app.include_router(admin.router, prefix="/api/v1")
+    app.include_router(directory.router, prefix="/api/v1")
+    app.include_router(agents.router, prefix="/api/v1")
+    app.include_router(projects.router, prefix="/api/v1")
     app.router.lifespan_context = application_lifespan(chat_enabled=chat_enabled)
     if chat_enabled:
         app.include_router(chat.router, prefix="/api/v1")
         app.include_router(drafts.router, prefix="/api/v1")
         app.include_router(tasks.router, prefix="/api/v1")
+        app.include_router(inbox.router, prefix="/api/v1")
         app.include_router(automations.router, prefix="/api/v1")
         mcp_cfg = mcp_config_from(settings)
         mcp_service = McpService(mcp_cfg, _TaskServiceProxy(app))
@@ -190,6 +224,10 @@ def create_app(*, chat_enabled: bool = True) -> FastAPI:
     async def automation_error_handler(request: Request, exc: AutomationError) -> Any:
         return failure(request, exc.status_code, exc.code, exc.message, exc.data)
 
+    @app.exception_handler(InboxError)
+    async def inbox_error_handler(request: Request, exc: InboxError) -> Any:
+        return failure(request, exc.status_code, exc.code, exc.message, exc.data)
+
     @app.exception_handler(DraftError)
     async def draft_error_handler(request: Request, exc: DraftError) -> Any:
         return failure(request, exc.status_code, exc.code, exc.message, exc.data)
@@ -200,6 +238,10 @@ def create_app(*, chat_enabled: bool = True) -> FastAPI:
 
     @app.exception_handler(ConnectorError)
     async def connector_error_handler(request: Request, exc: ConnectorError) -> Any:
+        return failure(request, exc.status_code, exc.code, exc.message, exc.data)
+
+    @app.exception_handler(CollabError)
+    async def collaboration_error_handler(request: Request, exc: CollabError) -> Any:
         return failure(request, exc.status_code, exc.code, exc.message, exc.data)
 
     @app.middleware("http")

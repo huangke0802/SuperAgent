@@ -783,3 +783,50 @@ def review_task(
     task.updated_at = now
     db.flush()
     return task, True
+
+
+def answer_confirmation_in(
+    db,
+    identity_id: str,
+    task_id: str,
+    request_id: str,
+    expected_version: int,
+    content_version: int,
+    answer: str,
+    now: datetime,  # noqa: ANN001
+) -> Task | None:
+    """Consume one pending clarification in the original Task transaction.
+
+    This is the compatibility point used by Inbox's default-closed advancement
+    policy. It does not expose a new HTTP answer API and never changes the run
+    result: it only resumes the queued Task after a verified answer. A person
+    answering first, a version change or a cancellation makes this update lose.
+    """
+    task = db.scalar(
+        select(Task).where(Task.id == task_id, Task.identity_id == identity_id).with_for_update()
+    )
+    if task is None:
+        return None
+    changed = db.execute(
+        update(Task)
+        .where(
+            Task.id == task_id,
+            Task.identity_id == identity_id,
+            Task.status == "waiting_confirmation",
+            Task.confirmation_request_id == request_id,
+            Task.confirmation_expected_version == expected_version,
+            Task.version == content_version,
+            Task.confirmation_answered_at.is_(None),
+        )
+        .values(
+            status="queued",
+            version=Task.version + 1,
+            confirmation_answered_at=now,
+            confirmation_answer=answer,
+            updated_at=now,
+        )
+    ).rowcount
+    if changed != 1:
+        return None
+    db.flush()
+    return task

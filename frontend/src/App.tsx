@@ -1,21 +1,36 @@
-import { useCallback, useEffect, useState, type MouseEvent } from 'react'
+import { useCallback, useEffect, useRef, useState, type MouseEvent } from 'react'
 import { fetchMe, logout, type AuthIdentity } from './api/auth.ts'
 import { PASSWORD_CHANGE_REQUIRED_EVENT, UNAUTHORIZED_EVENT } from './api/chat.ts'
-import { rememberOrganization } from './auth-storage.ts'
+import { clearLoginPrefill, rememberOrganization } from './auth-storage.ts'
+import { AgentsView } from './components/AgentsView'
 import { AutomationsView } from './components/AutomationsView'
 import { ChatWorkspace } from './components/ChatWorkspace'
 import { ConnectorsView } from './components/ConnectorsView'
+import { CostView } from './components/CostView'
 import { DeliverablesView } from './components/DeliverablesView'
+import { InboxView } from './components/InboxView'
 import { IntegrationsView } from './components/IntegrationsView'
 import { LoginView } from './components/LoginView'
 import { ModelsView } from './components/ModelsView'
 import { PersonalSettingsView } from './components/PersonalSettingsView'
+import { ProjectDetailView } from './components/ProjectDetailView'
+import { ProjectsView } from './components/ProjectsView'
 import { RegisterView } from './components/RegisterView'
 import { SkillsView } from './components/SkillsView'
 import { TasksView } from './components/TasksView'
+import { UsersView } from './components/UsersView'
 import { buildHref, navigate, useRoute } from './router.ts'
 
-type ViewKey = 'workspace' | 'tasks' | 'automations' | 'deliverables' | 'connectors' | 'admin'
+type ViewKey =
+  | 'workspace'
+  | 'tasks'
+  | 'inbox'
+  | 'projects'
+  | 'cost'
+  | 'automations'
+  | 'deliverables'
+  | 'connectors'
+  | 'admin'
 
 type AuthState =
   | { status: 'loading' }
@@ -25,6 +40,9 @@ type AuthState =
 const NAV_ITEMS: { key: ViewKey; label: string }[] = [
   { key: 'workspace', label: '工作台' },
   { key: 'tasks', label: '任务' },
+  { key: 'inbox', label: '收件箱' },
+  { key: 'projects', label: '项目' },
+  { key: 'cost', label: '成本' },
   { key: 'automations', label: '自动化' },
   { key: 'deliverables', label: '工作成果' },
 ]
@@ -53,9 +71,10 @@ const ADMIN_PLACEHOLDERS: Record<AdminKey, string> = {
   usage: '用量统计尚未实现；未知用量不会按零展示。',
 }
 
-function AdminView({ isAdmin }: { isAdmin: boolean }) {
+function AdminView({ identity }: { identity: AuthIdentity }) {
   const [section, setSection] = useState<AdminKey>('overview')
   const current = ADMIN_SECTIONS.find((item) => item.key === section) ?? ADMIN_SECTIONS[0]
+  const isAdmin = identity.is_admin
 
   return (
     <>
@@ -77,19 +96,27 @@ function AdminView({ isAdmin }: { isAdmin: boolean }) {
         <div className="admin__head">
           <h1 className="admin__title">{current.label}</h1>
           <p className="admin__sub">
-            {section === 'models'
-              ? '分别管理本机 CLI 引擎、模型服务和 CLI 绑定。'
-              : section === 'skills'
-                ? 'Skill 管理，运行时加载将在后续课程实现。'
-                : section === 'integrations'
-                  ? '公司在外部系统上的应用；员工在「资源 → 连接」用本人账号授权。'
-                  : section === 'connectors'
-                    ? '配置 Streamable HTTP MCP、个人授权与工具发现。'
-                    : '管理入口 · 尚未实现'}
+            {section === 'users'
+              ? '创建用户、调整角色和状态，并按期望版本避免并发覆盖。'
+              : section === 'agents'
+                ? '普通 Agent 与协作邀请；个人 SuperAgent 不展示邀请入口。'
+                : section === 'models'
+                  ? '分别管理本机 CLI 引擎、模型服务和 CLI 绑定。'
+                  : section === 'skills'
+                    ? 'Skill 管理，运行时加载将在后续课程实现。'
+                    : section === 'integrations'
+                      ? '公司在外部系统上的应用；员工在「资源 → 连接」用本人账号授权。'
+                      : section === 'connectors'
+                        ? '配置 Streamable HTTP MCP、个人授权与工具发现。'
+                        : '管理入口 · 尚未实现'}
           </p>
         </div>
         <div className="admin__body">
-          {section === 'models' ? (
+          {section === 'users' ? (
+            <UsersView />
+          ) : section === 'agents' ? (
+            <AgentsView identity={identity} />
+          ) : section === 'models' ? (
             <ModelsView />
           ) : section === 'skills' ? (
             <SkillsView />
@@ -127,6 +154,20 @@ export default function App() {
   const [taskGoal, setTaskGoal] = useState<string | null>(null)
   const [taskSourceSessionId, setTaskSourceSessionId] = useState<string | null>(null)
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null)
+  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null)
+  const [sessionEpoch, setSessionEpoch] = useState(0)
+  const identityKeyRef = useRef<string | null>(null)
+
+  const resetSessionState = useCallback(() => {
+    setView('workspace')
+    setResourcesOpen(false)
+    setTaskGoal(null)
+    setTaskSourceSessionId(null)
+    setSelectedTaskId(null)
+    setSelectedProjectId(null)
+    setSessionEpoch((epoch) => epoch + 1)
+    clearLoginPrefill()
+  }, [])
 
   useEffect(() => {
     let active = true
@@ -145,6 +186,16 @@ export default function App() {
       active = false
     }
   }, [])
+
+  useEffect(() => {
+    if (auth.status !== 'authenticated') {
+      identityKeyRef.current = null
+      return
+    }
+    const key = `${auth.identity.organization_id}:${auth.identity.user_id}:${auth.identity.auth_version ?? ''}`
+    if (identityKeyRef.current && identityKeyRef.current !== key) resetSessionState()
+    identityKeyRef.current = key
+  }, [auth, resetSessionState])
 
   useEffect(() => {
     if (
@@ -170,6 +221,7 @@ export default function App() {
 
   useEffect(() => {
     const onUnauthorized = () => {
+      resetSessionState()
       setAuth({ status: 'anonymous' })
       navigate('/login', { replace: true })
     }
@@ -190,7 +242,7 @@ export default function App() {
       window.removeEventListener(UNAUTHORIZED_EVENT, onUnauthorized)
       window.removeEventListener(PASSWORD_CHANGE_REQUIRED_EVENT, onPasswordChangeRequired)
     }
-  }, [])
+  }, [resetSessionState])
 
   const markPasswordChanged = useCallback((identity: AuthIdentity) => {
     setAuth({ status: 'authenticated', identity })
@@ -224,6 +276,7 @@ export default function App() {
     try {
       await logout()
     } finally {
+      resetSessionState()
       setAuth({ status: 'anonymous' })
       navigate('/login', { replace: true })
     }
@@ -280,7 +333,10 @@ export default function App() {
               key={item.key}
               type="button"
               aria-current={item.key === view ? 'page' : undefined}
-              onClick={() => setView(item.key)}
+              onClick={() => {
+                setView(item.key)
+                if (item.key === 'projects') setSelectedProjectId(null)
+              }}
             >
               {item.label}
             </button>
@@ -356,7 +412,11 @@ export default function App() {
         }`}
       >
         {view === 'workspace' && (
-          <ChatWorkspace onCreateTask={createTaskFromChat} onOpenTask={openTask} />
+          <ChatWorkspace
+            key={sessionEpoch}
+            onCreateTask={createTaskFromChat}
+            onOpenTask={openTask}
+          />
         )}
         {view === 'tasks' && (
           <TasksView
@@ -367,12 +427,25 @@ export default function App() {
             onInitialTaskUsed={() => setSelectedTaskId(null)}
           />
         )}
+        {view === 'inbox' && <InboxView onOpenTask={openTask} />}
+        {view === 'projects' &&
+          (selectedProjectId ? (
+            <ProjectDetailView
+              projectId={selectedProjectId}
+              onBack={() => setSelectedProjectId(null)}
+              onOpenTask={openTask}
+              onCreateTask={(goal) => createTaskFromChat(goal, null)}
+            />
+          ) : (
+            <ProjectsView onOpenProject={setSelectedProjectId} />
+          ))}
+        {view === 'cost' && <CostView identity={auth.identity} />}
         {view === 'automations' && <AutomationsView onOpenTask={openTask} />}
         {view === 'deliverables' && <DeliverablesView onOpenTask={openTask} />}
         {view === 'connectors' && (
           <ConnectorsView mode="resource" isAdmin={auth.identity.is_admin} />
         )}
-        {view === 'admin' && <AdminView isAdmin={auth.identity.is_admin} />}
+        {view === 'admin' && <AdminView identity={auth.identity} />}
       </div>
     </>
   )

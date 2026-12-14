@@ -11,7 +11,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from ..core.config import settings
 from ..db import session as db_session
-from ..db.models import Organization, User, utc_now
+from ..db.models import AuthSession, Organization, User, utc_now
 from . import storage
 from .errors import (
     AuthError,
@@ -24,18 +24,35 @@ from .security import hash_password, new_session_token, verify_password
 logger = logging.getLogger("superagent.auth")
 
 
-def user_payload(user: User, organization: Organization) -> dict[str, Any]:
-    """The one user shape shared by login, /me and change-password."""
-    return {
+def user_payload(user: User, organization: Organization, session: AuthSession | None = None) -> dict[str, Any]:
+    """The one user shape shared by login, /me, deps and change-password.
+
+    Session identifiers are included for the authorization layer only; session
+    tokens and password hashes never appear here.
+    """
+    if user.company_role in {"admin", "member"}:
+        role = "admin" if user.company_role == "admin" and user.is_admin else "member"
+    else:
+        role = "admin" if user.is_admin else "member"
+    data = {
         "user_id": user.id,
         "username": user.username,
+        "display_name": user.display_name or user.username,
         "organization_id": organization.id,
+        "company_id": user.company_id or organization.id,
+        "company_role": role,
         "organization_slug": organization.slug,
         "organization_name": organization.name,
-        "is_admin": bool(user.is_admin),
+        "is_admin": role == "admin",
         "identity_id": organization.identity_id,
+        "status": user.status,
+        "auth_version": int(user.auth_version or 1),
         "must_change_password": bool(user.must_change_password),
     }
+    if session is not None:
+        data["session_id"] = session.id
+        data["csrf_token"] = session.csrf_token
+    return data
 
 
 def register(organization_name: str, organization_slug: str) -> dict[str, Any]:
@@ -59,6 +76,9 @@ def register(organization_name: str, organization_slug: str) -> dict[str, Any]:
                 organization.id,
                 organization_slug,
                 password_hash,
+                company_id=organization.id,
+                display_name=organization_name,
+                company_role="admin",
                 is_admin=True,
                 must_change_password=True,
                 now=now,
@@ -89,14 +109,27 @@ def login(organization_slug: str, username: str, password: str) -> tuple[dict[st
         if user is None or not verify_password(password, user.password_hash):
             raise invalid_credentials()
         token = new_session_token()
-        storage.create_session(
+        session = storage.create_session(
             db,
             user.id,
             token,
             now + timedelta(seconds=settings.auth_session_ttl_seconds),
             now,
+            company_id=user.company_id or organization.id,
+            auth_version=int(user.auth_version or 1),
+            csrf_token=secrets.token_urlsafe(32),
         )
-        data = user_payload(user, organization)
+        data = user_payload(user, organization, session)
+        # First successful login gets one private SuperAgent; the key keeps
+        # retries and later logins from creating a second one.
+        from ..authz.guard import Principal
+        from ..collaboration.agents import ensure_personal_agent
+
+        ensure_personal_agent(
+            db,
+            Principal(company_id=user.company_id or organization.id, user_id=user.id),
+            now,
+        )
     return data, token
 
 
@@ -107,7 +140,7 @@ def user_for_session(token: str) -> dict[str, Any] | None:
         if found is None:
             return None
         _, user, organization = found
-        return user_payload(user, organization)
+        return user_payload(user, organization, found[0])
 
 
 def logout(token: str) -> None:
@@ -131,7 +164,7 @@ def change_password(
         user.must_change_password = False
         user.updated_at = now
         storage.revoke_other_sessions(db, user.id, token, now)
-        return user_payload(user, organization)
+        return user_payload(user, organization, found[0])
 
 
 def bootstrap_legacy_identity() -> None:

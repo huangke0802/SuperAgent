@@ -24,6 +24,42 @@ export type AgentCurrentSession = {
   updated_at: string | null
 }
 
+export type AgentInviteStatus =
+  | 'pending_owner'
+  | 'pending_invitee'
+  | 'accepted'
+  | 'declined'
+  | 'cancelled'
+  | 'expired'
+
+export type AgentMember = {
+  user_id: string
+  username?: string
+  display_name?: string
+  role?: 'owner' | 'member' | string
+  joined_at?: string | null
+  can_remove?: boolean
+  can_leave?: boolean
+  actions?: string[]
+  [key: string]: unknown
+}
+
+export type AgentInvite = {
+  invite_id: string
+  agent_id: string
+  invitee_user_id?: string | null
+  invitee_username?: string | null
+  status?: AgentInviteStatus | string
+  created_at?: string
+  updated_at?: string
+  can_confirm?: boolean
+  can_accept?: boolean
+  can_decline?: boolean
+  can_cancel?: boolean
+  actions?: string[]
+  [key: string]: unknown
+}
+
 export type Agent = {
   agent_id: string
   kind: AgentKind
@@ -40,6 +76,17 @@ export type Agent = {
   skills: AgentSkill[]
   connectors: AgentConnector[]
   current_session: AgentCurrentSession | null
+  /** Section 14 collaboration fields; optional for older responses. */
+  is_personal?: boolean
+  personal?: boolean
+  scope?: string
+  owner_user_id?: string | null
+  my_role?: string | null
+  can_invite?: boolean
+  actions?: string[]
+  invites?: AgentInvite[]
+  members?: AgentMember[]
+  [key: string]: unknown
 }
 
 export type AgentSession = {
@@ -69,6 +116,20 @@ export type AgentPayload = {
   connectors: AgentConnectorPayload[]
 }
 
+export type AgentInvitePayload = {
+  user_id?: string
+  username?: string
+  role?: 'owner' | 'member' | string
+}
+
+export type AgentInviteActionResult = {
+  invite?: AgentInvite
+  member?: AgentMember
+  status?: string
+  reused?: boolean
+  [key: string]: unknown
+}
+
 export type AgentListResult = {
   agents: Agent[]
   current_sessions?: Record<string, AgentCurrentSession | null>
@@ -76,7 +137,7 @@ export type AgentListResult = {
 
 export type AgentDetailResult = {
   agent: Agent
-  sessions: AgentSession[]
+  sessions?: AgentSession[]
 }
 
 export type AgentCreateResult = {
@@ -102,8 +163,9 @@ const API = '/api/v1/agents'
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   let response: Response
+  const url = path.startsWith('/api/') ? path : `${API}${path}`
   try {
-    response = await fetch(`${API}${path}`, {
+    response = await fetch(url, {
       ...init,
       credentials: 'include',
       headers: {
@@ -158,6 +220,56 @@ function invalid(message: string): ChatApiError {
   return new ChatApiError({ status: 200, code: 'INVALID_RESPONSE', message, requestId: null })
 }
 
+function asObject(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {}
+}
+
+/** Section 14 permissions come from the backend; absence means "not denied". */
+export function actionAllowed(source: unknown, action: string): boolean {
+  const record = asObject(source)
+  const explicit = record[`can_${action}`] ?? record[`${action}_allowed`]
+  if (typeof explicit === 'boolean') return explicit
+  const actions = record.actions ?? record.available_actions ?? record.permissions
+  if (Array.isArray(actions)) return actions.some((item) => String(item) === action)
+  return true
+}
+
+/** Personal SuperAgents never expose an invite entry point. */
+export function isPersonalAgent(agent: Agent, currentUserId?: string | null): boolean {
+  const scope = String(agent.scope ?? '').toLowerCase()
+  if (agent.is_personal === true || agent.personal === true || scope === 'personal') return true
+  return (
+    agent.kind === 'super' &&
+    Boolean(currentUserId) &&
+    Boolean(agent.owner_user_id) &&
+    agent.owner_user_id === currentUserId
+  )
+}
+
+export function canInviteAgent(agent: Agent, currentUserId?: string | null): boolean {
+  return !isPersonalAgent(agent, currentUserId) && actionAllowed(agent, 'invite')
+}
+
+export function agentInvitesOf(source: unknown): AgentInvite[] {
+  const record = asObject(source)
+  for (const key of ['invites', 'agent_invites', 'pending_invites']) {
+    const value = record[key]
+    if (Array.isArray(value)) return value.map((item) => asObject(item) as AgentInvite)
+  }
+  return []
+}
+
+export function agentMembersOf(source: unknown): AgentMember[] {
+  const record = asObject(source)
+  for (const key of ['members', 'agent_members']) {
+    const value = record[key]
+    if (Array.isArray(value)) return value.map((item) => asObject(item) as AgentMember)
+  }
+  return []
+}
+
 export const listAgents = (signal?: AbortSignal) =>
   request<AgentListResult>('', { method: 'GET', signal }).then((data) => {
     if (!Array.isArray(data?.agents)) throw invalid('Agent 列表格式不正确')
@@ -166,8 +278,9 @@ export const listAgents = (signal?: AbortSignal) =>
 
 export const fetchAgent = (agentId: string, signal?: AbortSignal) =>
   request<AgentDetailResult>(agentPath(agentId), { method: 'GET', signal }).then((data) => {
-    if (!data?.agent || !Array.isArray(data.sessions)) throw invalid('Agent 详情格式不正确')
-    return data
+    if (!data?.agent) throw invalid('Agent 详情格式不正确')
+    if (data.sessions !== undefined && !Array.isArray(data.sessions)) throw invalid('Agent 详情格式不正确')
+    return { ...data, sessions: Array.isArray(data.sessions) ? data.sessions : [] }
   })
 
 export const createAgent = (payload: AgentPayload) =>
@@ -214,5 +327,57 @@ export const selectAgentSession = (agentId: string, sessionId: string) =>
     if (!data?.session) throw invalid('选择 Agent 会话结果格式不正确')
     return data.session
   })
+
+function inviteActionPath(inviteId: string, action: 'confirm' | 'accept' | 'decline' | 'cancel'): string {
+  return `/api/v1/agent-invites/${encodeURIComponent(inviteId)}/${action}`
+}
+
+export const createAgentInvite = (agentId: string, payload: AgentInvitePayload) =>
+  request<{ invite?: AgentInvite } & AgentInvite>(`${agentPath(agentId)}/invites`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  }).then((data) => {
+    const invite = data?.invite ?? (data as AgentInvite)
+    if (!invite?.invite_id) throw invalid('创建 Agent 邀请结果格式不正确')
+    return invite
+  })
+
+export const confirmAgentInvite = (inviteId: string, requestId?: string) =>
+  request<AgentInviteActionResult>(inviteActionPath(inviteId, 'confirm'), {
+    method: 'POST',
+    body: JSON.stringify(requestId ? { request_id: requestId } : {}),
+  })
+
+export const acceptAgentInvite = (inviteId: string, requestId?: string) =>
+  request<AgentInviteActionResult>(inviteActionPath(inviteId, 'accept'), {
+    method: 'POST',
+    body: JSON.stringify(requestId ? { request_id: requestId } : {}),
+  })
+
+export const declineAgentInvite = (inviteId: string, requestId?: string) =>
+  request<AgentInviteActionResult>(inviteActionPath(inviteId, 'decline'), {
+    method: 'POST',
+    body: JSON.stringify(requestId ? { request_id: requestId } : {}),
+  })
+
+export const cancelAgentInvite = (inviteId: string, requestId?: string) =>
+  request<AgentInviteActionResult>(inviteActionPath(inviteId, 'cancel'), {
+    method: 'POST',
+    body: JSON.stringify(requestId ? { request_id: requestId } : {}),
+  })
+
+export const listAgentMembers = (agentId: string, signal?: AbortSignal) =>
+  request<{ members: AgentMember[] }>(`${agentPath(agentId)}/members`, { method: 'GET', signal }).then(
+    (data) => {
+      if (!Array.isArray(data?.members)) throw invalid('Agent 成员列表格式不正确')
+      return data.members
+    },
+  )
+
+export const removeAgentMember = (agentId: string, userId: string) =>
+  request<{ user_id: string; status?: string }>(
+    `${agentPath(agentId)}/members/${encodeURIComponent(userId)}`,
+    { method: 'DELETE' },
+  )
 
 export { ChatApiError, describeError }

@@ -19,18 +19,27 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.mysql import DATETIME as MYSQL_DATETIME
 from sqlalchemy.dialects.mysql import MEDIUMTEXT
+from sqlalchemy.dialects.mysql import TIMESTAMP as MYSQL_TIMESTAMP
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .base import Base
 
 # MySQL DATETIME has no time zone: values are always written as naive UTC.
 _TIMESTAMP = DateTime().with_variant(MYSQL_DATETIME(fsp=6), "mysql")
+# Section 14 tenant rows use timezone-aware values. MySQL TIMESTAMP stores UTC
+# and converts on read, while SQLite keeps the original aware datetime.
+_TZ_TIMESTAMP = DateTime(timezone=True).with_variant(MYSQL_TIMESTAMP(fsp=6), "mysql")
 _LONG_TEXT = Text().with_variant(MEDIUMTEXT(), "mysql")
 
 
 def utc_now() -> datetime:
     """Naive UTC timestamp, matching what MySQL stores."""
     return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def utc_now_tz() -> datetime:
+    """Aware UTC timestamp for section 14 tenant rows."""
+    return datetime.now(timezone.utc)
 
 
 class SystemMetadata(Base):
@@ -103,11 +112,12 @@ class ChatRun(Base):
     # Process or container reference. Internal only; never sent to the browser.
     resource_ref: Mapped[str | None] = mapped_column(String(191), nullable=True)
     created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
-    # Written before the run is handed to the Runtime, and only then. NULL
-    # means no CLI can have been started for this run.
-    submitted_at: Mapped[datetime | None] = mapped_column(_TIMESTAMP, nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(_TIMESTAMP, nullable=True)
     ended_at: Mapped[datetime | None] = mapped_column(_TIMESTAMP, nullable=True)
+    # Written before the run is handed to the Runtime, and only then. NULL
+    # means no CLI can have been started for this run. Appended by migration
+    # 0003, so it follows the three lifecycle timestamps.
+    submitted_at: Mapped[datetime | None] = mapped_column(_TIMESTAMP, nullable=True)
     # Request identifier from the HTTP turn that created this run. Appended by
     # migration 0006, so it stays last in the model column order.
     request_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
@@ -187,6 +197,7 @@ class Task(Base):
     __table_args__ = (
         Index("ix_tasks_identity_created", "identity_id", "created_at", "id"),
         Index("ix_tasks_status_created", "status", "created_at", "id"),
+        UniqueConstraint("identity_id", "source_proposal_id", name="uq_tasks_source_proposal"),
     )
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True)
@@ -200,12 +211,6 @@ class Task(Base):
     parent_task_id: Mapped[str | None] = mapped_column(
         String(32), ForeignKey("tasks.id", name="fk_tasks_parent"), nullable=True
     )
-    # The execution employee frozen at confirmation time. NULL keeps the
-    # original platform-default execution path.
-    assignee_agent_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    # Safe summary of the frozen role/skill/connector/model inputs. The full
-    # skill text lives in the task draft snapshot, not in ordinary API output.
-    agent_snapshot: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     # queued | running | succeeded | failed | cancelled | interrupted
     status: Mapped[str] = mapped_column(String(16), nullable=False)
     # A stop was asked for. The Task stays `running` until the exit is confirmed.
@@ -226,6 +231,32 @@ class Task(Base):
     created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
     finished_at: Mapped[datetime | None] = mapped_column(_TIMESTAMP, nullable=True)
+    # The execution employee frozen at confirmation time. NULL keeps the
+    # original platform-default execution path.
+    assignee_agent_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # Safe summary of the frozen role/skill/connector/model inputs. The full
+    # skill text lives in the task draft snapshot, not in ordinary API output.
+    agent_snapshot: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    source_proposal_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # Version and the optional single Inbox proposal that created this Task.
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    # Pending clarification of the original Harness. Inbox only reads/answers it
+    # through the Task transaction helper; it never starts a second engine.
+    confirmation_request_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    confirmation_type: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    confirmation_question: Mapped[str | None] = mapped_column(_LONG_TEXT, nullable=True)
+    confirmation_snapshot: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    confirmation_expected_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    confirmation_allowed_actions: Mapped[list[Any] | None] = mapped_column(JSON, nullable=True)
+    confirmation_created_at: Mapped[datetime | None] = mapped_column(_TIMESTAMP, nullable=True)
+    confirmation_answered_at: Mapped[datetime | None] = mapped_column(_TIMESTAMP, nullable=True)
+    confirmation_answer: Mapped[str | None] = mapped_column(_LONG_TEXT, nullable=True)
+    # Section 14 project execution provenance. All are server-derived.
+    company_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    actor_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    project_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    workspace_ref: Mapped[str | None] = mapped_column(String(191), nullable=True)
+    auth_snapshot_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
 
 class TaskRun(Base):
@@ -408,6 +439,8 @@ class Organization(Base):
     slug: Mapped[str] = mapped_column(String(32), nullable=False)
     identity_id: Mapped[str] = mapped_column(String(64), nullable=False)
     created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+    # Section 14 company lifecycle, appended by migration 0016. Legacy rows are active.
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="active")
 
 
 class User(Base):
@@ -416,6 +449,9 @@ class User(Base):
     __tablename__ = "users"
     __table_args__ = (
         UniqueConstraint("organization_id", "username", name="uq_users_org_username"),
+        UniqueConstraint(
+            "company_id", "username_normalized", name="uq_users_company_username"
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True)
@@ -432,6 +468,16 @@ class User(Base):
     )
     created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+    # Section 14 columns appended by migration 0016. company_id is explicit on
+    # every tenant row; the old organization_id column is kept and backfilled.
+    company_id: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    username_normalized: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    display_name: Mapped[str] = mapped_column(String(100), nullable=False, default="")
+    email: Mapped[str | None] = mapped_column(String(191), nullable=True)
+    company_role: Mapped[str] = mapped_column(String(16), nullable=False, default="member")
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="active")
+    auth_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
 
 
 class AuthSession(Base):
@@ -453,6 +499,13 @@ class AuthSession(Base):
     expires_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
     revoked_at: Mapped[datetime | None] = mapped_column(_TIMESTAMP, nullable=True)
     created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+    # Section 14 columns appended by migration 0016. The digest mirrors
+    # token_hash; legacy rows were backfilled, so it is never NULL.
+    token_digest: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    company_id: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    auth_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    csrf_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    last_activity_at: Mapped[datetime | None] = mapped_column(_TIMESTAMP, nullable=True)
 
 
 class ModelSource(Base):
@@ -640,17 +693,13 @@ class TaskDraftRecord(Base):
     id: Mapped[str] = mapped_column(String(32), primary_key=True)
     identity_id: Mapped[str] = mapped_column(String(64), nullable=False)
     agent_id: Mapped[str] = mapped_column(String(64), nullable=False)
-    session_id: Mapped[str] = mapped_column(String(32), nullable=False)
-    source_chat_run_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    session_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    source_chat_run_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     consuming_chat_run_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     title: Mapped[str] = mapped_column(String(200), nullable=False)
     goal: Mapped[str] = mapped_column(_LONG_TEXT, nullable=False)
     acceptance_criteria: Mapped[list[Any]] = mapped_column(JSON, nullable=False)
     input_template_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    # Optional execution agent frozen when the SuperAgent proposes the task.
-    assignee_agent_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    # Safe role/skill/connector summary plus controlled skill text. Never logged.
-    agent_snapshot: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     # pending | confirmed | consumed | cancelled | expired
     status: Mapped[str] = mapped_column(String(16), nullable=False)
     task_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
@@ -661,6 +710,16 @@ class TaskDraftRecord(Base):
     created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
     expires_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+    # Appended by migration 0013: the optional execution agent frozen when the
+    # SuperAgent proposes the task, and a safe role/skill/connector summary.
+    assignee_agent_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    agent_snapshot: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    # Appended by migration 0015. chat keeps the original required-session
+    # contract; inbox has no chat run and carries its own owner and batch.
+    source_kind: Mapped[str] = mapped_column(String(16), nullable=False, default="chat")
+    owner_user_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    batch_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    proposal_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
 
 class McpRunGrant(Base):
@@ -680,12 +739,13 @@ class McpRunGrant(Base):
     chat_run_id: Mapped[str] = mapped_column(String(32), nullable=False)
     allowed_tools: Mapped[list[str]] = mapped_column(JSON, nullable=False)
     draft_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    # task | agent. The type is fixed by the server-side continuation, never by
-    # a tool argument; it decides which single confirm tool may be used.
-    draft_type: Mapped[str] = mapped_column(String(16), nullable=False, default="task")
     created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
     expires_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
     revoked_at: Mapped[datetime | None] = mapped_column(_TIMESTAMP, nullable=True)
+    # task | agent. The type is fixed by the server-side continuation, never by
+    # a tool argument; it decides which single confirm tool may be used.
+    # Appended by migration 0011, so it stays last in the model column order.
+    draft_type: Mapped[str] = mapped_column(String(16), nullable=False, default="task")
 
 
 class Skill(Base):
@@ -860,5 +920,622 @@ class ConnectorTest(Base):
     server_version: Mapped[str | None] = mapped_column(String(191), nullable=True)
     checked_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
     created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+
+
+class InboxSource(Base):
+    """A server-registered source instance. The browser never registers one."""
+
+    __tablename__ = "inbox_sources"
+    __table_args__ = (
+        UniqueConstraint(
+            "identity_id", "owner_user_id", "kind", "name", name="uq_inbox_sources_scope"
+        ),
+        Index("ix_inbox_sources_owner", "identity_id", "owner_user_id", "kind", "enabled"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    identity_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    owner_user_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    fixture_config: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+
+
+class InboxEvent(Base):
+    """One normalized, tenant-scoped message. Raw text is only shown to its owner."""
+
+    __tablename__ = "inbox_events"
+    __table_args__ = (
+        UniqueConstraint(
+            "identity_id",
+            "owner_user_id",
+            "source_instance_id",
+            "external_event_id",
+            name="uq_inbox_events_external",
+        ),
+        Index(
+            "ix_inbox_events_queue",
+            "identity_id",
+            "owner_user_id",
+            "source_instance_id",
+            "priority",
+            "status",
+            "received_at",
+            "id",
+        ),
+        Index("ix_inbox_events_batch", "identity_id", "batch_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    identity_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    owner_user_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    source_instance_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    external_event_id: Mapped[str] = mapped_column(String(191), nullable=False)
+    chat_id: Mapped[str] = mapped_column(String(191), nullable=False, default="")
+    thread_id: Mapped[str] = mapped_column(String(191), nullable=False, default="")
+    sender_id: Mapped[str] = mapped_column(String(191), nullable=False, default="")
+    text: Mapped[str] = mapped_column(_LONG_TEXT, nullable=False)
+    text_bytes: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    priority: Mapped[str] = mapped_column(String(8), nullable=False)
+    triage_reason: Mapped[str] = mapped_column(String(191), nullable=False)
+    # pending | processing | processed | ignored | failed
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    batch_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    truncated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    occurred_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+    received_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+
+
+class InboxBatch(Base):
+    """A fixed set of events; retries never change its membership."""
+
+    __tablename__ = "inbox_batches"
+    __table_args__ = (
+        Index(
+            "ix_inbox_batches_retry",
+            "identity_id",
+            "owner_user_id",
+            "status",
+            "next_retry_at",
+            "id",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    identity_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    owner_user_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    source_instance_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    priority: Mapped[str] = mapped_column(String(8), nullable=False)
+    thread_id: Mapped[str] = mapped_column(String(191), nullable=False, default="")
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    active_attempt: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    next_retry_at: Mapped[datetime | None] = mapped_column(_TIMESTAMP, nullable=True)
+    input_cutoff: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+    processor_version: Mapped[str] = mapped_column(String(64), nullable=False)
+    input_digest: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    started_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(_TIMESTAMP, nullable=True)
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    error_message: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+
+
+class InboxBatchEvent(Base):
+    __tablename__ = "inbox_batch_events"
+    __table_args__ = (
+        UniqueConstraint("identity_id", "event_id", name="uq_inbox_batch_events_event"),
+        UniqueConstraint("batch_id", "ordinal", name="uq_inbox_batch_events_ordinal"),
+        Index("ix_inbox_batch_events_batch", "identity_id", "batch_id", "ordinal"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    identity_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    owner_user_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    batch_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    event_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    ordinal: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+
+
+class InboxBackgroundRun(Base):
+    """A purpose-scoped Runtime run. Internal references are never returned to the API."""
+
+    __tablename__ = "inbox_background_runs"
+    __table_args__ = (
+        UniqueConstraint("batch_id", "attempt_no", name="uq_inbox_runs_batch_attempt"),
+        Index(
+            "ix_inbox_runs_active",
+            "identity_id",
+            "owner_user_id",
+            "status",
+            "finished_at",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    identity_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    owner_user_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    purpose: Mapped[str] = mapped_column(String(24), nullable=False)
+    batch_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    action_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    attempt_no: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    runtime_ref: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    cli: Mapped[str] = mapped_column(String(32), nullable=False, default="mock")
+    model: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    environment: Mapped[str] = mapped_column(String(32), nullable=False, default="local")
+    usage_aggregation: Mapped[str] = mapped_column(String(16), nullable=False, default="unknown")
+    input_tokens: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    output_tokens: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    cache_read_tokens: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    cache_write_tokens: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    usage_source: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    cost: Mapped[float | None] = mapped_column(Numeric(18, 8), nullable=True)
+    currency: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    cost_source: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    is_estimated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    price_source: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    price_version: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    started_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(_TIMESTAMP, nullable=True)
+    cleanup_confirmed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+
+
+class InboxProposal(Base):
+    __tablename__ = "inbox_proposals"
+    __table_args__ = (
+        UniqueConstraint("batch_id", "proposal_key", name="uq_inbox_proposals_batch_key"),
+        Index("ix_inbox_proposals_owner", "identity_id", "owner_user_id", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    identity_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    owner_user_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    batch_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    proposal_key: Mapped[str] = mapped_column(String(100), nullable=False)
+    disposition: Mapped[str] = mapped_column(String(24), nullable=False)
+    source_refs: Mapped[list[Any]] = mapped_column(JSON, nullable=False, default=list)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    explanation: Mapped[str] = mapped_column(_LONG_TEXT, nullable=False)
+    summary: Mapped[str] = mapped_column(_LONG_TEXT, nullable=False, default="")
+    validation_result: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    draft_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    task_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="accepted")
+    created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+
+
+class InboxAction(Base):
+    __tablename__ = "inbox_actions"
+    __table_args__ = (
+        UniqueConstraint(
+            "identity_id", "owner_user_id", "idempotency_key", name="uq_inbox_actions_idempotency"
+        ),
+        Index("ix_inbox_actions_owner", "identity_id", "owner_user_id", "kind", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    identity_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    owner_user_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    proposal_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    task_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    request_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(191), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    target_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    expected_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    policy_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    policy_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+
+
+class InboxWorkItem(Base):
+    __tablename__ = "inbox_work_items"
+    __table_args__ = (
+        UniqueConstraint(
+            "identity_id", "owner_user_id", "idem_key", name="uq_inbox_work_items_idem"
+        ),
+        Index(
+            "ix_inbox_work_items_owner",
+            "identity_id",
+            "owner_user_id",
+            "status",
+            "kind",
+            "created_at",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    identity_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    owner_user_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    kind: Mapped[str] = mapped_column(String(24), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    detail: Mapped[str] = mapped_column(_LONG_TEXT, nullable=False, default="")
+    source_kind: Mapped[str] = mapped_column(String(24), nullable=False)
+    source_proposal_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    source_event_ids: Mapped[list[Any]] = mapped_column(JSON, nullable=False, default=list)
+    task_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    request_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    waiting_reason: Mapped[str | None] = mapped_column(_LONG_TEXT, nullable=True)
+    evidence_refs: Mapped[list[Any]] = mapped_column(JSON, nullable=False, default=list)
+    expected_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    resolved_request_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    idem_key: Mapped[str] = mapped_column(String(191), nullable=False)
+    action_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+
+
+class InboxTracking(Base):
+    __tablename__ = "inbox_tracking"
+    __table_args__ = (
+        UniqueConstraint("identity_id", "owner_user_id", "task_id", name="uq_inbox_tracking_task"),
+        Index(
+            "ix_inbox_tracking_due",
+            "identity_id",
+            "owner_user_id",
+            "status",
+            "next_check_at",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    identity_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    owner_user_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    task_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    source_proposal_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    last_observed_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    current_request_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    current_request_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    next_check_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+    work_item_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="active")
+    created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+
+
+class InboxAdvancement(Base):
+    """One deterministic advancement attempt and its auditable decision."""
+
+    __tablename__ = "inbox_advancements"
+    __table_args__ = (
+        UniqueConstraint(
+            "identity_id", "owner_user_id", "action_id", name="uq_inbox_advancements_action"
+        ),
+        Index(
+            "ix_inbox_advancements_task",
+            "identity_id",
+            "owner_user_id",
+            "task_id",
+            "created_at",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    identity_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    owner_user_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    task_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    request_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    question_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    question_fixture_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    action: Mapped[str] = mapped_column(String(16), nullable=False)
+    reason: Mapped[str] = mapped_column(_LONG_TEXT, nullable=False, default="")
+    evidence_refs: Mapped[list[Any]] = mapped_column(JSON, nullable=False, default=list)
+    answer: Mapped[str | None] = mapped_column(_LONG_TEXT, nullable=True)
+    policy_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    policy_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    action_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    run_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(_TIMESTAMP, nullable=False)
+
+
+class Agent(Base):
+    """A collaboration resource. Personal SuperAgents are private by design."""
+
+    __tablename__ = "agents"
+    __table_args__ = (
+        UniqueConstraint("personal_key", name="uq_agents_personal_key"),
+        UniqueConstraint("lead_project_id", name="uq_agents_lead_project"),
+        Index("ix_agents_company_owner", "company_id", "owner_user_id", "kind"),
+        Index("ix_agents_company_project", "company_id", "project_id", "deleted_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    company_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    owner_user_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False, default="standard")
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    role_description: Mapped[str] = mapped_column(String(500), nullable=False, default="")
+    persona: Mapped[str] = mapped_column(_LONG_TEXT, nullable=False, default="")
+    avatar_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    model_mode: Mapped[str] = mapped_column(String(16), nullable=False, default="default")
+    execution_config_ref: Mapped[str | None] = mapped_column(String(191), nullable=True)
+    agent_revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    skill_ids: Mapped[list[Any]] = mapped_column(JSON, nullable=False, default=list)
+    connector_refs: Mapped[list[Any]] = mapped_column(JSON, nullable=False, default=list)
+    current_session_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    project_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    lead_project_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    scope_revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    personal_key: Mapped[str | None] = mapped_column(String(191), nullable=True)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="active")
+    deleted_at: Mapped[datetime | None] = mapped_column(_TZ_TIMESTAMP, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(_TZ_TIMESTAMP, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(_TZ_TIMESTAMP, nullable=False)
+
+
+class AgentMember(Base):
+    __tablename__ = "agent_members"
+    __table_args__ = (
+        UniqueConstraint("company_id", "agent_id", "user_id", name="uq_agent_members_scope"),
+        Index("ix_agent_members_user", "company_id", "user_id", "active"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    company_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    agent_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    user_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    added_by: Mapped[str] = mapped_column(String(64), nullable=False)
+    active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    joined_at: Mapped[datetime] = mapped_column(_TZ_TIMESTAMP, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(_TZ_TIMESTAMP, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(_TZ_TIMESTAMP, nullable=False)
+
+
+class AgentInvite(Base):
+    __tablename__ = "agent_invites"
+    __table_args__ = (
+        UniqueConstraint("active_key", name="uq_agent_invites_active"),
+        Index("ix_agent_invites_agent_status", "company_id", "agent_id", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    company_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    agent_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    owner_user_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    invitee_user_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    scope_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False)
+    active_key: Mapped[str | None] = mapped_column(String(191), nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(_TZ_TIMESTAMP, nullable=False)
+    owner_confirmed_at: Mapped[datetime | None] = mapped_column(_TZ_TIMESTAMP, nullable=True)
+    accepted_at: Mapped[datetime | None] = mapped_column(_TZ_TIMESTAMP, nullable=True)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    created_at: Mapped[datetime] = mapped_column(_TZ_TIMESTAMP, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(_TZ_TIMESTAMP, nullable=False)
+
+
+class Project(Base):
+    __tablename__ = "projects"
+    __table_args__ = (
+        UniqueConstraint("lead_agent_id", name="uq_projects_lead_agent"),
+        Index("ix_projects_company_owner_status", "company_id", "owner_user_id", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    company_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    owner_user_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    description: Mapped[str] = mapped_column(String(1000), nullable=False, default="")
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="active")
+    lead_agent_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    archived_at: Mapped[datetime | None] = mapped_column(_TZ_TIMESTAMP, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(_TZ_TIMESTAMP, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(_TZ_TIMESTAMP, nullable=False)
+
+
+class ProjectMember(Base):
+    __tablename__ = "project_members"
+    __table_args__ = (
+        UniqueConstraint("company_id", "project_id", "user_id", name="uq_project_members_scope"),
+        Index("ix_project_members_user", "company_id", "user_id", "active"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    company_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    project_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    user_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    added_by: Mapped[str] = mapped_column(String(64), nullable=False)
+    active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    joined_at: Mapped[datetime] = mapped_column(_TZ_TIMESTAMP, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(_TZ_TIMESTAMP, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(_TZ_TIMESTAMP, nullable=False)
+
+
+class ProjectInvite(Base):
+    __tablename__ = "project_invites"
+    __table_args__ = (
+        UniqueConstraint("active_key", name="uq_project_invites_active"),
+        Index("ix_project_invites_project_status", "company_id", "project_id", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    company_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    project_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    inviter_user_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    invitee_user_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    scope_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    active_key: Mapped[str | None] = mapped_column(String(191), nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(_TZ_TIMESTAMP, nullable=False)
+    accepted_at: Mapped[datetime | None] = mapped_column(_TZ_TIMESTAMP, nullable=True)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    created_at: Mapped[datetime] = mapped_column(_TZ_TIMESTAMP, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(_TZ_TIMESTAMP, nullable=False)
+
+
+class ProjectAgent(Base):
+    __tablename__ = "project_agents"
+    __table_args__ = (
+        UniqueConstraint("company_id", "project_id", "agent_id", name="uq_project_agents_scope"),
+        UniqueConstraint("agent_id", name="uq_project_agents_agent"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    company_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    project_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    agent_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    added_by: Mapped[str] = mapped_column(String(64), nullable=False)
+    active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    created_at: Mapped[datetime] = mapped_column(_TZ_TIMESTAMP, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(_TZ_TIMESTAMP, nullable=False)
+
+
+class ProjectBrief(Base):
+    __tablename__ = "project_briefs"
+    __table_args__ = (UniqueConstraint("company_id", "project_id", name="uq_project_briefs_scope"),)
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    company_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    project_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    content: Mapped[str] = mapped_column(_LONG_TEXT, nullable=False, default="")
+    actor: Mapped[str] = mapped_column(String(64), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    created_at: Mapped[datetime] = mapped_column(_TZ_TIMESTAMP, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(_TZ_TIMESTAMP, nullable=False)
+
+
+class ProjectMemory(Base):
+    __tablename__ = "project_memories"
+    __table_args__ = (Index("ix_project_memories_project", "company_id", "project_id", "created_at"),)
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    company_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    project_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    title: Mapped[str] = mapped_column(String(200), nullable=False, default="")
+    content: Mapped[str] = mapped_column(_LONG_TEXT, nullable=False)
+    source: Mapped[str] = mapped_column(String(191), nullable=False, default="member")
+    actor: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(_TZ_TIMESTAMP, nullable=False)
+
+
+class ProjectRepo(Base):
+    __tablename__ = "project_repos"
+    __table_args__ = (Index("ix_project_repos_project", "company_id", "project_id", "created_at"),)
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    company_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    project_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    name: Mapped[str] = mapped_column(String(200), nullable=False, default="")
+    url: Mapped[str] = mapped_column(String(500), nullable=False)
+    provider: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    default_branch: Mapped[str] = mapped_column(String(120), nullable=False, default="main")
+    purpose: Mapped[str] = mapped_column(String(500), nullable=False, default="")
+    actor: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(_TZ_TIMESTAMP, nullable=False)
+
+
+class ProjectFile(Base):
+    __tablename__ = "project_files"
+    __table_args__ = (Index("ix_project_files_project", "company_id", "project_id", "created_at"),)
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    company_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    project_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    path: Mapped[str] = mapped_column(String(500), nullable=False)
+    title: Mapped[str] = mapped_column(String(200), nullable=False, default="")
+    description: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    repo_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    actor: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(_TZ_TIMESTAMP, nullable=False)
+
+
+class ProjectItem(Base):
+    __tablename__ = "project_items"
+    __table_args__ = (
+        UniqueConstraint(
+            "company_id", "project_id", "kind", "item_id", name="uq_project_items_scope"
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    company_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    project_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    item_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    actor: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(_TZ_TIMESTAMP, nullable=False)
+
+
+class WorkspaceRef(Base):
+    __tablename__ = "workspace_refs"
+    __table_args__ = (
+        Index("ix_workspace_refs_scope", "company_id", "scope_type", "scope_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    company_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    scope_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    scope_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    actor: Mapped[str] = mapped_column(String(64), nullable=False)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    root_ref: Mapped[str] = mapped_column(String(191), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="active")
+    created_at: Mapped[datetime] = mapped_column(_TZ_TIMESTAMP, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(_TZ_TIMESTAMP, nullable=False)
+
+
+class CliStateBinding(Base):
+    __tablename__ = "cli_state_bindings"
+    __table_args__ = (
+        UniqueConstraint(
+            "company_id", "agent_id", "session_id", "actor", name="uq_cli_state_binding_scope"
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    company_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    agent_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    session_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    actor: Mapped[str] = mapped_column(String(64), nullable=False)
+    cli_key: Mapped[str] = mapped_column(String(32), nullable=False)
+    config_ref: Mapped[str] = mapped_column(String(191), nullable=False, default="")
+    scope_revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    auth_digest: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    state_ref: Mapped[str] = mapped_column(String(191), nullable=False, default="")
+    message_cursor: Mapped[str] = mapped_column(String(191), nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(_TZ_TIMESTAMP, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(_TZ_TIMESTAMP, nullable=False)
+
+
+class RequestIdempotency(Base):
+    __tablename__ = "request_idempotency"
+    __table_args__ = (
+        UniqueConstraint(
+            "company_id", "actor_id", "scope", "request_id", name="uq_request_idempotency_scope"
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    company_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    actor_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    scope: Mapped[str] = mapped_column(String(64), nullable=False)
+    request_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    response: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(_TZ_TIMESTAMP, nullable=False)
 
 

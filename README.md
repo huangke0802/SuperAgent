@@ -605,12 +605,46 @@ SuperAgent 的讨论轮通过真实 MCP 协议使用 `list_agents`、`prepare_ag
 
 页面区分“已绑定”“本次已准备”“真实 CLI 使用未验证”；Agent 草案显示“已确认，尚未创建”，只有服务端返回真实 `created_agent_id` 后才展示入口。模型回复不用于证明 Agent 或 Task 已创建，Skill 正文不出现在页面摘要、日志或 MCP 结果中。
 
+## 事件队列与 Inbox（第 13 节）
+
+`0015` 建立 `inbox_sources/events/batches/batch_events/background_runs/proposals/actions/work_items/tracking/advancements`，并给 `tasks` 增加 `source_proposal_id`、版本与澄清请求兼容字段，给 `task_drafts` 增加 `source_kind=inbox` 来源（旧草案保持 `chat`）。API 在 `/api/v1/inbox`：`POST /mock-events`、`GET /events`、`GET /batches/{id}`、`GET /proposals`、`GET /proposals/{id}`、`POST /proposals/{id}/confirm|cancel`、`POST /batches/{id}/retry`、`GET /work-items`、`POST /todos/{id}/resolve`、`GET /tasks/{id}/advancements`。Task 确认仍走 `TaskService.create_in`，等待答复仍走 Task 的受控事务；Inbox 不新增通用 answer API。开关：`INBOX_MOCK_ENABLED`（默认 `false`，关闭时 Mock 注入返回 403）、`INBOX_AUTO_CREATE_ENABLED`（默认 `false`）、`INBOX_ADVANCEMENT_ENABLED`（默认 `false`）；等待时长字段为 `INBOX_P1_WAITING_DURATION_SECONDS=3600`、`INBOX_P2_WAITING_DURATION_SECONDS=86400`（代码内的 `waiting_duration`），不是每日定时简报。真实渠道、真实 CLI 的只读工具能力与真实外部通知均未验证，当前仅支持受控 Mock Runtime。
+
+## 协作、项目与安全（第 14 节）
+
+迁移 `0016` 建立公司用户与成员、Agent 成员/邀请、项目/项目成员/项目邀请、项目 Agent 关联、项目简报/记忆/仓库/文件索引以及会话安全摘要所需的表。与既有迁移一样，迁移和应用启动分离：本机执行 `uv run --project backend alembic -c backend/alembic.ini upgrade head`，Compose 执行 `docker compose run --rm backend alembic upgrade head`；服务就绪不代表迁移已完成。
+
+实际路径映射如下（统一信封 `{code, message, data, request_id}`，写请求沿用第 14 节的 CSRF 与会话安全机制）：
+
+- 用户与通讯录：`GET/POST /api/v1/admin/users`、`PATCH /api/v1/admin/users/{id}`、`GET /api/v1/directory/users`。
+- Agent：`GET/POST /api/v1/agents`，`GET/PUT/DELETE /api/v1/agents/{id}`，`GET/POST /api/v1/agents/{id}/sessions`，`POST /api/v1/agents/{id}/sessions/{sid}/select`。
+- Agent 协作：`POST /api/v1/agents/{id}/invites`，`POST /api/v1/agent-invites/{id}/{confirm|accept|decline|cancel}`，`GET /api/v1/agents/{id}/members`，`DELETE /api/v1/agents/{id}/members/{uid}`。
+- 项目：`GET/POST /api/v1/projects`，`GET/PATCH /api/v1/projects/{id}`，`POST /api/v1/projects/{id}/invites`，`POST /api/v1/project-invites/{id}/{accept|decline|cancel}`，`GET /api/v1/projects/{id}/members`，`DELETE /api/v1/projects/{id}/members/{uid}`，`POST/DELETE /api/v1/projects/{id}/agents/{aid}`，`GET/PATCH /api/v1/projects/{id}/brief`，`GET/POST /api/v1/projects/{id}/memory`，`GET/POST /api/v1/projects/{id}/repos`，`GET/POST /api/v1/projects/{id}/files`，`GET/POST /api/v1/projects/{id}/tasks`，`POST /api/v1/projects/{id}/{archive|reopen}`。
+
+认证接口沿用现有路径：`POST /api/v1/auth/change-password` 与文档中的 `/auth/password` 等价，保留现路径不改；`GET /api/v1/auth/me` 只返回当前安全摘要与 CSRF token，不返回会话值、密码哈希或权限全集。邀请是两步流程：所有者先确认，受邀人再接受或拒绝；取消动作仅按后端返回的可用动作展示，服务端最终校验资源关系；个人 SuperAgent 保持私有，不提供邀请入口。公司 `admin` 不自动获得 Chat、Task 或项目内容权限，前端隐藏操作不构成授权。管理页中的用户与 Agent 入口已接入第 14 节真实接口，原“约定与限制”中的占位描述以本节为准。
+
+## 成本优化与审计（第 15 节）
+
+迁移 `0017` 建立成本候选、价格版本、路由规则、月度配额、预留结算、用量与脱敏操作审计表；同样按上面的迁移命令执行，应用启动不自动建表。共 16 个 `/api/v1/cost/*` 端点，分组映射如下：
+
+- 候选：`GET/POST /api/v1/cost/candidates`、`PATCH /api/v1/cost/candidates/{id}`、`POST /api/v1/cost/candidates/{id}/enable`、`POST /api/v1/cost/candidates/{id}/disable`。
+- 价格：`GET /api/v1/cost/prices?candidate_id=`、`POST /api/v1/cost/prices`。
+- 规则：`GET /api/v1/cost/rules`、`PATCH /api/v1/cost/rules/{task_type}`。
+- 配额：`GET /api/v1/cost/quotas`、`PATCH /api/v1/cost/quotas/{user_id}`、`GET /api/v1/cost/quotas/me`。
+- 预留：`GET /api/v1/cost/reservations`、`POST /api/v1/cost/reservations/{id}/reconcile`。
+- 汇总：`GET /api/v1/cost/usage`、`GET /api/v1/cost/audit`。
+
+默认配置：`COST_ADMISSION_ENABLED` 默认为关闭；开启后 Chat、Inbox 在启动 CLI 前执行敏感输入检查、模型规则路由与 Token 预留（Task 与 Inbox 后台步骤复用同一准入入口）。单次预留教学初值为 Chat `4000`、Task `20000`、Inbox 分析与需要 CLI 的推进各 `4000` Token，仅用于教学，不代表预测，也不是模型硬上限。月度额度未配置时不限制；显式 `unlimited` 与有限额度分开保存，`0` 不代表无限。金额与单价使用 `Decimal` 快照计算；无法归一的用量和未知价格保持 `null`，不按零处理；费用为估算值，USD 不作为本课额度单位。管理员页面提供候选与规则、价格、员工配额、异常核对、用量汇总、操作审计六个分区；员工页面显示本人额度、已结算、预留、未知与超额，并只按权限查询个人用量。
+
+## 未验证与边界（第 14/15 节）
+
+以下能力未验证或尚未实现，不按“已完成”表述：真实渠道接入、真实 CLI 端到端路由与付费探测、Docker/强隔离、SSO、microVM、远程 Worker、完整 OAuth、分布式撤权、防篡改审计与特定合规认证均未验证或未实现。Mock 只用于测试，不用于证明生产可用性。第 16 节文档本身把这些能力列为后续演进项；本版保留只读审计、脱敏摘要与稳定错误码，但不声称具备防篡改、合规认证或跨分布式节点即时撤权能力。
+
 ## 约定与限制
 
 - 业务接口统一返回 `code`、`message`、`data` 和 `request_id`；`request_id` 由服务端生成，同时写入 `X-Request-ID` 响应头和 JSON 结构化日志。客户端传入的同名请求头不会被信任。
 - 日志只输出到标准输出，包含 `timestamp`、`level`、`service`、`method`、`path`、`status_code`、`duration_ms` 和 `request_id`；Runtime 日志增加 `run_id`、`cli_id`、`error_category` 与 `resource_id`。不记录数据库密码、令牌、请求正文、原始 CLI 事件或异常堆栈。
 - 迁移与应用启动分离，不在应用启动时自动建表；就绪接口也不代表迁移已完成。
-- 工作台的资料上传，以及管理页面中的用户、用量仍为占位入口，标注“后续实现/尚未实现”。Agent 选择与 Agent 管理已接入真实实体；任务、工作成果、自动化、Skill、模型与外部连接已有真实数据与页面。
+- 工作台的资料上传仍为占位入口；用户管理、Agent 协作、项目与成本汇总已接入第 14/15 节真实接口与页面，任务、工作成果、自动化、Skill、模型与外部连接已有真实数据与页面。
 - Runtime 仅在本机进程内管理运行句柄，重启后不恢复旧 CLI 进程；local 继承宿主机权限、不提供隔离，docker 容器也不是强隔离边界。
 - 用户目标默认通过标准输入传给 CLI，避免出现在进程列表和日志；ZCode 的 `--prompt` 必须携带用户文本，因此只有目标文字（绝不含 API Key）出现在其进程参数里。
 - 当前不引入 ClickHouse、Redis、消息队列、向量数据库或 Agent 编排框架，也不实现 HTTP 运行接口和模型 API 调用；这些留给后续课程。任务队列与后台调度仅在本进程内实现（第 08 节），Automation 扫描器同样只在本进程内运行（第 09 节）。

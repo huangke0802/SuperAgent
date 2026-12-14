@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 
 from ..db.ids import new_id
 from ..db.models import AuthSession, Organization, User
@@ -22,9 +22,14 @@ def organization_by_identity(db, identity_id: str) -> Organization | None:  # no
 def user_by_username(
     db, organization_id: str, username: str  # noqa: ANN001
 ) -> User | None:
+    normalized = username.strip().lower()
     return db.scalar(
         select(User).where(
-            User.organization_id == organization_id, User.username == username
+            User.organization_id == organization_id,
+            or_(
+                User.username_normalized == normalized,
+                User.username == username,
+            ),
         )
     )
 
@@ -54,6 +59,9 @@ def create_user(
     username: str,
     password_hash: str,
     *,
+    company_id: str | None = None,
+    display_name: str | None = None,
+    company_role: str | None = None,
     is_admin: bool = True,
     must_change_password: bool = True,
     now: datetime,
@@ -61,7 +69,11 @@ def create_user(
     row = User(
         id=new_id(),
         organization_id=organization_id,
+        company_id=company_id or organization_id,
         username=username,
+        username_normalized=username.strip().lower(),
+        display_name=display_name or username,
+        company_role=company_role or ("admin" if is_admin else "member"),
         password_hash=password_hash,
         is_admin=is_admin,
         must_change_password=must_change_password,
@@ -79,12 +91,22 @@ def create_session(
     token: str,
     expires_at: datetime,
     now: datetime,
+    *,
+    company_id: str,
+    auth_version: int = 1,
+    csrf_token: str,
 ) -> AuthSession:
+    digest = hash_session_token(token)
     row = AuthSession(
         id=new_id(),
-        token_hash=hash_session_token(token),
+        token_hash=digest,
+        token_digest=digest,
+        company_id=company_id,
         user_id=user_id,
+        auth_version=auth_version,
+        csrf_token=csrf_token,
         expires_at=expires_at,
+        last_activity_at=now,
         revoked_at=None,
         created_at=now,
     )
@@ -106,10 +128,17 @@ def active_session(
     if session is None:
         return None
     user = user_by_id(db, session.user_id)
-    if user is None:
+    if (
+        user is None
+        or user.status != "active"
+        or user.company_id != session.company_id
+        or session.auth_version != user.auth_version
+    ):
         return None
     organization = db.scalar(
-        select(Organization).where(Organization.id == user.organization_id)
+        select(Organization).where(
+            Organization.id == user.organization_id, Organization.status == "active"
+        )
     )
     if organization is None:
         return None
